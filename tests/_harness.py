@@ -40,6 +40,7 @@ BASELINE_DIR = os.path.join(HERE, ".baseline", PLUGIN_NAME)
 LOG = []            # [(level, message)]
 LLM_TOOLS = []      # 假 llm_tools.func_list
 COMMANDS = []       # 注册过的指令名
+EVENT_LISTENERS = []  # 注册过的事件监听 [(event_type, fn_name)]
 
 
 class FakeTool:
@@ -109,10 +110,23 @@ def _install_stubs():
         pass
 
     class _Filter:
+        EventMessageType = types.SimpleNamespace(
+            ALL="ALL",
+            GROUP_MESSAGE="GROUP_MESSAGE",
+            PRIVATE_MESSAGE="PRIVATE_MESSAGE",
+        )
+
         def command(self, name=None, **kwargs):
             def deco(fn):
                 fn.__command_name__ = name
                 COMMANDS.append(name)
+                return fn
+            return deco
+
+        def event_message_type(self, event_type=None, **kwargs):
+            def deco(fn):
+                fn.__event_message_type__ = event_type
+                EVENT_LISTENERS.append((event_type, fn.__name__))
                 return fn
             return deco
 
@@ -250,9 +264,12 @@ def baseline_dir():
     return BASELINE_DIR if os.path.isdir(BASELINE_DIR) else None
 
 
-def new_instance(main_module, data_dir, students_path=None):
+def new_instance(main_module, data_dir, students_path=None, config=None):
     """建一个插件实例。students_path 只有旧实现（按文件路径工作）才需要传。"""
-    plugin = main_module.BAWikiPlugin(None)
+    if config is not None:
+        plugin = main_module.BAWikiPlugin(None, config=config)
+    else:
+        plugin = main_module.BAWikiPlugin(None)
     plugin.data_dir = str(data_dir)
     if students_path is not None:
         plugin.data_path = str(students_path)
@@ -266,12 +283,38 @@ def ensure_ready(instance):
 
 
 class FakeEvent:
-    def __init__(self, message, umo="umo-test"):
+    def __init__(
+        self,
+        message,
+        umo="umo-test",
+        *,
+        is_group=False,
+        is_at_or_wake_command=False,
+        raw_message_str=None,
+    ):
         self.message_str = message
         self.unified_msg_origin = umo
+        self._is_group = bool(is_group)
+        self.is_at_or_wake_command = bool(is_at_or_wake_command)
+        self.message_obj = types.SimpleNamespace(
+            message_str=message if raw_message_str is None else raw_message_str
+        )
+        self._stopped = False
         self.results = []
         self.images = []       # image_result() 产出的图片（URL 或本地路径）
         self.sent = []         # event.send(MessageChain) 直接发出的组件
+
+    def is_private_chat(self):
+        return not self._is_group
+
+    def get_group_id(self):
+        return "group-test" if self._is_group else ""
+
+    def stop_event(self):
+        self._stopped = True
+
+    def is_stopped(self):
+        return self._stopped
 
     def plain_result(self, text):
         self.results.append(text)
@@ -308,11 +351,37 @@ class _FakeResult:
         return self
 
 
-async def run_ba(plugin, message, umo="umo-test"):
+async def run_ba_event(plugin, message, umo="umo-test"):
     ev = FakeEvent(message, umo)
     async for _ in plugin.ba_cmd(ev):
         pass
+    return ev
+
+
+async def run_ba(plugin, message, umo="umo-test"):
+    ev = await run_ba_event(plugin, message, umo)
     return ev.results
+
+
+async def run_fuzzy(
+    plugin,
+    message,
+    umo="umo-test",
+    *,
+    is_group=False,
+    wake=False,
+    raw_message_str=None,
+):
+    ev = FakeEvent(
+        message,
+        umo,
+        is_group=is_group,
+        is_at_or_wake_command=wake,
+        raw_message_str=raw_message_str,
+    )
+    async for _ in plugin.fuzzy_listener(ev):
+        pass
+    return ev
 
 
 async def call_tool(tool, message, **kwargs):
