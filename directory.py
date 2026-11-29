@@ -194,6 +194,7 @@ def build_index(students: dict, names: dict, profiles: dict, aliases: dict) -> d
         dev = str(students[sid].get("DevName") or "")
         if dev:
             add(dev, sid, "dev", dev)
+        add(sid, sid, "id", sid)
         profile = profiles.get(sid) or {}
         for alias in _kivo_aliases(profile.get("kivo") or {}):
             add(alias, sid, "kivo", alias)
@@ -218,14 +219,40 @@ def build_index(students: dict, names: dict, profiles: dict, aliases: dict) -> d
 
 
 def _resolve_alias_target(target: str, names: dict, profiles: dict) -> str | None:
-    """别名表的值 -> 角色 ID。支持官方名（任意语言）、DevName、显示名、角色 ID。"""
-    want = normalize(target)
+    """别名表的值 -> 角色 ID。支持官方名（任意语言）、DevName、显示名、kivo 译名/全名/绰号、角色 ID。"""
+    raw = str(target or "").strip()
+    want = normalize(raw)
+    if not want:
+        return None
+    if raw in profiles or raw in names:
+        return raw
     for sid, by_lang in names.items():
-        if target == str(sid) or want in {normalize(v) for v in by_lang.values()}:
+        if raw == str(sid) or want in {normalize(v) for v in by_lang.values()}:
             return str(sid)
     for sid, profile in profiles.items():
-        if want and want in (normalize(profile.get("display") or ""), normalize(profile.get("dev") or "")):
+        if want in (normalize(profile.get("display") or ""), normalize(profile.get("dev") or "")):
             return str(sid)
+    for sid, by_lang in names.items():
+        for v in by_lang.values():
+            if any(want == normalize(alt) for alt in _name_variants(v)):
+                return str(sid)
+    for sid, profile in profiles.items():
+        display = profile.get("display") or ""
+        if display and any(want == normalize(alt) for alt in _name_variants(display)):
+            return str(sid)
+    kivo_hits: list[tuple[int, str]] = []
+    for sid, profile in profiles.items():
+        kv = profile.get("kivo") or {}
+        if not kv:
+            continue
+        if any(want == normalize(alias) for alias in _kivo_aliases(kv)):
+            is_variant = bool(
+                kv.get("skin") or kv.get("skin_cn") or _NAME_VARIANT_RE.match(profile.get("display") or "")
+            )
+            kivo_hits.append((1 if is_variant else 0, str(sid)))
+    if kivo_hits:
+        kivo_hits.sort(key=lambda item: item[0])
+        return kivo_hits[0][1]
     return None
 
 
@@ -252,6 +279,7 @@ def load_all(data_dir: str) -> dict:
     profiles = build_profiles(students, names, kv)
     index = build_index(students, names, profiles, load_aliases(key))
     vwords = collect_variant_words(names)
+    bases = base_names(names)
     bundle = {
         "students": students,
         "names": names,
@@ -259,6 +287,7 @@ def load_all(data_dir: str) -> dict:
         "profiles": profiles,
         "index": index,
         "vwords": vwords,
+        "bases": bases,
     }
     _CACHE[key] = (now, bundle)
     return bundle
@@ -317,7 +346,7 @@ def resolve(data_dir: str, keyword: str, limit: int = 5) -> dict:
     names = bundle["names"]
     profiles = bundle["profiles"]
     kw = normalize(keyword)
-    bases = base_names(names)
+    bases = bundle["bases"] if "bases" in bundle else base_names(names)
     vwords = bundle["vwords"]
 
     # 2) 剥掉已知形态词，剩下的当基名；要求该学生的名字里确实含这个形态词
@@ -369,7 +398,6 @@ def resolve(data_dir: str, keyword: str, limit: int = 5) -> dict:
 def search(data_dir: str, keyword: str, limit: int = 5) -> list[dict]:
     """跨语言 + kivo 补充名 + 绰号 + 形态组合 + 模糊匹配。返回按质量排序的候选。"""
     bundle = load_all(data_dir)
-    students = bundle["students"]
     index = bundle["index"]
     profiles = bundle["profiles"]
     kw = normalize(keyword)
@@ -386,8 +414,6 @@ def search(data_dir: str, keyword: str, limit: int = 5) -> list[dict]:
     # 1) 精确（任意语言 / kivo 补充名 / 绰号 / 别名 / DevName / ID）
     for sid, lang, alias in index.get(kw, []):
         add(sid, 0, lang, alias)
-    if kw in {normalize(k) for k in students.keys()}:
-        add(kw, 0, "id", kw)
 
     # 2) 子串（双向），至少 2 字避免噪音
     if not hits and len(kw) >= 2:

@@ -364,8 +364,11 @@ BULLET_ENHANCE = {
 
 
 def add_weapon_tier_stats(stats: Stats, record: dict, ue_tier: int) -> None:
-    """专4（属性强化）：主属性克制率 +1000（即 +10%）。"""
-    if int(ue_tier or 0) < 4:
+    """专4（属性强化）：前锋（Main）角色主属性克制率 +1000（即 +10%）。
+
+    与 SchaleDB 一致：后援（Support）专4不加属性克制率。
+    """
+    if int(ue_tier or 0) < 4 or is_support_student(record):
         return
     stat = BULLET_ENHANCE.get(record.get("BulletType") or "")
     if stat:
@@ -521,11 +524,49 @@ def stability_min_damage(stability: int, stability_rate: int) -> float:
     return min(max(stability / (stability + 1000) + stability_rate / 10000, 0), 1) * 100
 
 
+SUPPORT_BONUS_STATS = (
+    ("MaxHP", "体力上限"),
+    ("AttackPower", "攻击力"),
+    ("DefensePower", "防御力"),
+    ("HealPower", "治疗力"),
+)
+
+
+def is_support_student(record: dict) -> bool:
+    """判定角色是否为后援（Special）学生。"""
+    return isinstance(record, dict) and record.get("SquadType") == "Support"
+
+
 def striker_bonus(total: int, stat_key: str, support_count: int = 2) -> int:
     """支援属性值：HP/攻 10%、防/治 5%（>2 个支援时全部 5%），向下取整。"""
     coef = {"MaxHP": 0.1, "AttackPower": 0.1, "DefensePower": 0.05, "HealPower": 0.05}
     rate = 0.05 if support_count > 2 else coef.get(stat_key, 0)
     return int(total * rate // 1)
+
+
+def support_bonus_from_full(record: dict, full: dict, support_count: int = 2) -> dict[str, int]:
+    """按 SchaleDB 口径计算后援角色提供给前排的支援属性（非后援角色返回空字典）。
+
+    注意：与游戏及 SchaleDB TI() 一致，支援属性值按**局外（入场前）面板**计算，
+    不含战斗入场后才触发的 Passive / WeaponPassive / ExtraPassive 技能 Buff。
+    """
+    if not is_support_student(record):
+        return {}
+    return {
+        label: striker_bonus(int(full.get(key, 0) or 0), key, support_count)
+        for key, label in SUPPORT_BONUS_STATS
+    }
+
+
+def _fmt_delta(key: str, delta: int) -> str:
+    """格式化局内相对局外的数值差值（带 +/- 符号）。"""
+    if delta == 0:
+        return "0"
+    sign = "+" if delta > 0 else ""
+    if key in PERCENT_STATS:
+        pct = delta / 100
+        return f"{sign}{pct:.0f}%" if delta % 100 == 0 else f"{sign}{pct:.2f}%"
+    return f"{delta:+,}"
 
 
 DISPLAY_STATS = (
@@ -538,10 +579,14 @@ DISPLAY_STATS = (
 def compute(record: dict, equipment_table: dict, *, level: int = 90, star: int = 5,
             equip_tiers=None, ue=None, weapon_level: int = 50, bond_level: int = 50,
             potential: int | None = None, skill_level: int = 10, ue_tier: int = 4,
-            students: dict | None = None) -> dict:
-    """算出最终面板。
+            students: dict | None = None, in_battle: bool = True) -> dict:
+    """算出面板数值。
 
-    ue=None 表示按数据里是否已实装自动判断；potential=None 表示「90 级时按满级 25、否则 0」。
+    - in_battle=False（局外/大厅面板）：等级+星级+好感+装备+爱用品+武器基础+能力解放；
+      不含战斗入场触发的 Passive/WeaponPassive/ExtraPassive 技能 Buff 及专4战斗克制。
+    - in_battle=True（局内/战斗面板，默认保持向后兼容）：在局外面板基础上叠加被动/专2/辅助技能
+      常驻自 Buff 与前锋专4主属性克制率（+10%）。
+    - ue=None 表示按数据里是否已实装自动判断；potential=None 表示「90 级时按满级 25、否则 0」。
     """
     star = max(1, min(int(star), 5))
     level = max(1, min(int(level), REGION["student_max_level"]))
@@ -578,8 +623,9 @@ def compute(record: dict, equipment_table: dict, *, level: int = 90, star: int =
             if value:
                 stats.add_buff(stat + "_Base", value)
 
-    add_skill_stats(stats, record, skill_level, ue_tier)
-    add_weapon_tier_stats(stats, record, ue_tier)
+    if in_battle:
+        add_skill_stats(stats, record, skill_level, ue_tier)
+        add_weapon_tier_stats(stats, record, ue_tier)
 
     full = {key: stats.total(key) for key in FULL_STAT_KEYS}
     totals = {stat: stats.total(stat) for stat in DISPLAY_STATS}
@@ -594,7 +640,103 @@ def compute(record: dict, equipment_table: dict, *, level: int = 90, star: int =
     totals["bond_variants"] = bond_variants
     totals["bond_total"] = bond_level + bond_alt_level * bond_variants
     totals["skill_level"] = skill_level if skill_level else 10
+    totals["in_battle"] = bool(in_battle)
     return totals
+
+
+def _pack_panel(totals: dict, record: dict, *, terrain_ue_tier: int,
+                support_bonus: dict[str, int]) -> dict:
+    full = totals["full"]
+    return {
+        "full": full,
+        "full_text": {
+            label: fmt_stat(key, full[key])
+            for key, label, _d, _p in FULL_STATS
+        },
+        "display": {STAT_LABEL[k]: totals[k] for k in DISPLAY_STATS},
+        "defense_reduction": totals["defense_reduction"],
+        "min_damage": totals["min_damage"],
+        "derived": {
+            "防御伤害减免": f"{totals['defense_reduction']:.2f}%",
+            "最低伤害": f"{totals['min_damage']:.2f}%",
+        },
+        "terrain": labels(record, terrain_ue_tier)["terrain"],
+        "support_bonus": dict(support_bonus),
+        "totals": totals,
+    }
+
+
+def compute_split(record: dict, equipment_table: dict, *, level: int = 90, star: int = 5,
+                  equip_tiers=None, ue=None, weapon_level: int = 50, bond_level: int = 50,
+                  potential: int | None = None, skill_level: int = 10, ue_tier: int = 4,
+                  students: dict | None = None) -> dict:
+    """同时计算局外面板（lobby）与局内面板（battle）及差异项（diff / terrain_diff）。
+
+    口径与 SchaleDB 官方引擎一致：
+    - lobby（局外）：等级/星级/好感/装备/爱用品/武器基础/能力解放，无被动技能自 Buff、无专3地形升阶、无专4战斗克制。
+    - battle（局内）：局外 + Passive/专2 WeaponPassive/ExtraPassive 自 Buff + 专3地形升阶 + 前锋专4克制率(+10%)。
+    - support_bonus（后援给前排的支援属性）：仅对 SquadType=="Support" 生效，严格按局外面板计算。
+    """
+    common_kwargs = dict(
+        level=level,
+        star=star,
+        equip_tiers=equip_tiers,
+        ue=ue,
+        weapon_level=weapon_level,
+        bond_level=bond_level,
+        potential=potential,
+        skill_level=skill_level,
+        ue_tier=ue_tier,
+        students=students,
+    )
+    lobby_totals = compute(record, equipment_table, in_battle=False, **common_kwargs)
+    battle_totals = compute(record, equipment_table, in_battle=True, **common_kwargs)
+    support_bonus = support_bonus_from_full(record, lobby_totals["full"])
+
+    lobby = _pack_panel(lobby_totals, record, terrain_ue_tier=0, support_bonus=support_bonus)
+    battle = _pack_panel(battle_totals, record, terrain_ue_tier=ue_tier, support_bonus=support_bonus)
+
+    diff: dict[str, dict] = {}
+    for key, label, _d, _p in FULL_STATS:
+        l_val = lobby_totals["full"][key]
+        b_val = battle_totals["full"][key]
+        if b_val != l_val:
+            diff[key] = {
+                "label": label,
+                "lobby": l_val,
+                "battle": b_val,
+                "delta": b_val - l_val,
+                "lobby_text": fmt_stat(key, l_val),
+                "battle_text": fmt_stat(key, b_val),
+                "delta_text": _fmt_delta(key, b_val - l_val),
+            }
+
+    terrain_diff: dict[str, dict[str, str]] = {}
+    for t_key in ("Street", "Outdoor", "Indoor"):
+        if lobby["terrain"][t_key] != battle["terrain"][t_key]:
+            terrain_diff[t_key] = {
+                "label": TERRAIN_LABEL.get(t_key, t_key),
+                "lobby": lobby["terrain"][t_key],
+                "battle": battle["terrain"][t_key],
+            }
+
+    return {
+        "lobby": lobby,
+        "battle": battle,
+        "diff": diff,
+        "terrain_diff": terrain_diff,
+        "is_support": is_support_student(record),
+        "support_bonus": support_bonus,
+        "gear": lobby_totals["gear"],
+        "potential": lobby_totals["potential"],
+        "bond": lobby_totals["bond"],
+        "bond_alt_level": lobby_totals["bond_alt_level"],
+        "bond_variants": lobby_totals["bond_variants"],
+        "bond_total": lobby_totals["bond_total"],
+        "skill_level": lobby_totals["skill_level"],
+        "ue_tier": int(ue_tier or 0),
+        "weapon_level": int(weapon_level or 0),
+    }
 
 
 _TERRAIN_UP = {"D": "C", "C": "B", "B": "A", "A": "S", "S": "SS"}

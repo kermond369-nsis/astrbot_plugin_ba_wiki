@@ -24,6 +24,20 @@ HEADERS = {
 
 _CACHE: dict[str, tuple[float, list[dict]]] = {}
 _CACHE_TTL = 600
+_CACHE_MAX_SIZE = 256
+
+
+def _prune_cache(now: float | None = None) -> None:
+    """清理过期缓存，并在超出容量上限时按时间淘汰最旧条目。"""
+    now = time.time() if now is None else now
+    expired = [k for k, (ts, _v) in _CACHE.items() if now - ts >= _CACHE_TTL]
+    for k in expired:
+        _CACHE.pop(k, None)
+    overflow = len(_CACHE) - _CACHE_MAX_SIZE
+    if overflow > 0:
+        oldest = sorted(_CACHE.items(), key=lambda item: item[1][0])[:overflow]
+        for k, _ in oldest:
+            _CACHE.pop(k, None)
 
 
 def _strip_html(text: str) -> str:
@@ -55,9 +69,12 @@ def search(keyword: str, limit: int = 5) -> dict:
     if not kw:
         return {"ok": False, "reason": "关键词为空", "videos": []}
 
+    now = time.time()
     hit = _CACHE.get(kw)
-    if hit and time.time() - hit[0] < _CACHE_TTL:
-        return {"ok": True, "cached": True, "keyword": kw, "videos": hit[1][:limit]}
+    if hit:
+        if now - hit[0] < _CACHE_TTL:
+            return {"ok": True, "cached": True, "keyword": kw, "videos": hit[1][:limit]}
+        _CACHE.pop(kw, None)
 
     params = urllib.parse.urlencode({
         "search_type": "video",
@@ -94,5 +111,7 @@ def search(keyword: str, limit: int = 5) -> dict:
         if len(videos) >= limit:
             break
 
-    _CACHE[kw] = (time.time(), videos)
+    now = time.time()
+    _CACHE[kw] = (now, videos)
+    _prune_cache(now)
     return {"ok": True, "keyword": kw, "videos": videos}

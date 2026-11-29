@@ -12,8 +12,9 @@
    （例如 DroidSansFallbackFull.ttf：中文正常但数字/英文/★ 全变方块，实测 38 个字符缺字形）
 
 公开接口：
-    status(data_dir) -> dict      # 供插件页/诊断用，不发网络请求
-    ensure(data_dir, force=False) -> dict   # 需要时下载，返回执行结果
+    configure(data_dir, mirror_prefix="") -> None
+    status(data_dir=None) -> dict                    # 供插件页/诊断用，不发网络请求
+    ensure(data_dir=None, force=False, log=None, mirror_prefix=None) -> dict  # 需要时下载，返回执行结果
 
 都不抛异常（除 KeyboardInterrupt），失败以 {"ok": False, "error": ...} 返回。
 """
@@ -51,6 +52,9 @@ SYSTEM_FONTS_BOLD = [
     "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Bold.otf",
 ]
 
+# 上游原始 GitHub 地址（自定义 mirror_prefix 会拼在它前面）
+UPSTREAM_URL = "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/{name}.ttc"
+
 # 下载源，按顺序尝试（第一个是 GitHub 加速，国内实测 278 KB/s）
 MIRRORS = [
     "https://ghfast.top/https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/{name}.ttc",
@@ -63,13 +67,19 @@ _FONT_MAGIC = (b"ttcf", b"OTTO", b"true", b"\x00\x01\x00\x00")
 _MIN_SIZE = 1_000_000     # 小于 1MB 的几乎不可能是完整 CJK 字体
 
 _DEFAULT_DIR = ""
+_DEFAULT_MIRROR_PREFIX = ""
 
 
-def configure(data_dir: str | None) -> None:
-    """记下插件数据目录，后续 status/ensure 可以省略参数。"""
-    global _DEFAULT_DIR
+def _normalize_prefix(mirror_prefix: str | None) -> str:
+    return str(mirror_prefix or "").strip().rstrip("/")
+
+
+def configure(data_dir: str | None, mirror_prefix: str = "") -> None:
+    """记下插件数据目录与下载加速前缀，后续 status/ensure 可以省略参数。"""
+    global _DEFAULT_DIR, _DEFAULT_MIRROR_PREFIX
     if data_dir:
         _DEFAULT_DIR = str(data_dir)
+    _DEFAULT_MIRROR_PREFIX = _normalize_prefix(mirror_prefix)
 
 
 def _dir(data_dir: str | None) -> str:
@@ -168,13 +178,27 @@ def _copy_system(target: str, bold: bool = False) -> str | None:
     return None
 
 
-def _download(name: str, target: str, timeout: int = 120) -> str | None:
-    """下载指定字体。成功返回使用的 URL。"""
+def _mirror_urls(name: str, mirror_prefix: str | None = None) -> list[str]:
+    """按优先级生成下载候选 URL：自定义 mirror_prefix 优先，失败再回退内置 MIRRORS。"""
+    raw_prefix = _DEFAULT_MIRROR_PREFIX if mirror_prefix is None else mirror_prefix
+    prefix = _normalize_prefix(raw_prefix)
+    urls: list[str] = []
+    if prefix:
+        urls.append(f"{prefix}/{UPSTREAM_URL.format(name=name)}")
     for pattern in MIRRORS:
         url = pattern.format(name=name)
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _download(name: str, target: str, timeout: int = 120,
+              mirror_prefix: str | None = None) -> str | None:
+    """下载指定字体。成功返回使用的 URL。"""
+    for url in _mirror_urls(name, mirror_prefix):
         tmp = target + ".part"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "astrbot-ba-wiki/0.6.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "astrbot-ba-wiki/0.9"})
             with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as f:
                 shutil.copyfileobj(resp, f, 1024 * 256)
             with open(tmp, "rb") as f:
@@ -199,10 +223,12 @@ def _download(name: str, target: str, timeout: int = 120) -> str | None:
     return None
 
 
-def ensure(data_dir: str | None = None, force: bool = False, log=None) -> dict:
+def ensure(data_dir: str | None = None, force: bool = False, log=None,
+           mirror_prefix: str | None = None) -> dict:
     """确保 data 下的两套字体可用。需要时复制/下载，返回执行结果。
 
     force=True 时即使已就绪也会重新获取（插件页「重新下载」按钮用）。
+    mirror_prefix=None 时沿用 configure 记住的值。
     """
     data_dir = _dir(data_dir)
     os.makedirs(data_dir, exist_ok=True)
@@ -220,7 +246,7 @@ def ensure(data_dir: str | None = None, force: bool = False, log=None) -> dict:
         if src:
             actions.append(f"{fname}: 从系统字体复制 {src}")
         else:
-            url = _download(family, target)
+            url = _download(family, target, mirror_prefix=mirror_prefix)
             if url:
                 actions.append(f"{fname}: 下载 {family} <- {url}")
             else:
