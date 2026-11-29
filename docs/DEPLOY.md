@@ -6,10 +6,10 @@
 |---|---|
 | AstrBot | 4.x |
 | Python | ≥ 3.10 |
-| 出网 | `schaledb.com:443`、`api.kivo.wiki:443`、`api.arona.icu:443`（或用中转）、`api.bilibili.com:443` |
-| 磁盘 | 数据目录约需 6 MB（`students_zh.json` 约 5 MB） |
+| 出网 | `schaledb.com:443`、`api.kivo.wiki:443`、`api.arona.icu:443`（或中转）、`api.bilibili.com:443`、`ba.gamekee.com:443` |
+| 磁盘 | 基础数据约 5 MB（`.min.json`）；若开启综合卡片全量预生成，约需额外 80~150 MB 存放全角色高清 PNG 与图标缓存 |
 
-插件只用 AstrBot 自带的 `aiohttp` / `Pillow`，无需额外安装依赖。
+插件只用 AstrBot 自带的 `Pillow` 与 Python 标准库（`sqlite3` / `urllib`），无需额外安装依赖。
 
 ## 安装
 
@@ -32,61 +32,65 @@ sudo systemctl restart astrbot     # 或在面板里重载插件
 | 目录 | 内容 | 是否随插件替换 |
 |---|---|---|
 | `<AstrBot>/data/plugins/astrbot_plugin_ba_wiki/` | 代码 | 是（升级时整体替换） |
-| `<AstrBot>/data/plugin_data/astrbot_plugin_ba_wiki/` | 数据、缓存、鉴权配置 | **否**（升级时保留） |
+| `<AstrBot>/data/plugin_data/astrbot_plugin_ba_wiki/` | 数据、缓存、卡片库、鉴权配置 | **否**（升级时保留） |
 
 数据目录里的文件：
 
-| 文件 | 作用 | 可删 |
+| 文件 / 目录 | 作用 | 可删 |
 |---|---|---|
-| `students_zh.json` | SchaleDB 技能与名称（约 5 MB） | 可（下次启动重下） |
+| `students_zh.json` | SchaleDB 技能与属性（`.min.json`，约 1.7 MB） | 可（下次启动重下） |
 | `names.json` | 七语言名称表 | 可（随 SchaleDB 重建） |
 | `meta.json` | ETag 与上次检查时间 | 可（等于强制重新校验） |
-| `kivo_students.json` | kivo 补充名缓存（24h） | 可（下次启动重抓，约 2 分钟） |
-| `equipment_zh.json` | 装备表（面板计算用，约 76 KB，7 天） | 可（首次查面板时重下） |
+| `equipment_zh.json` / `items_zh.json` / `furniture_zh.json` / `stages_zh.json` / `raids_zh.json` / `summons_zh.json` / `localization_zh.json` / `config.json` | SchaleDB 按需缓存表（7 天） | 可（按需自动重下） |
+| `kivo_students.json` | kivo 补充名与档案缓存（24h） | 可（下次启动后台并发重抓） |
+| `review_cards.json` / `review_cards/` | gamekee 角评索引与原图缓存（7 天） | 可（自动重抓） |
+| `cards_index.db` / `cards_prebuilt/` / `card_assets/` | 高清综合卡片 SQLite 索引库、全量成品 PNG 与图标缓存 | 可（按需重绘或 `/ba 卡片 预生成` 重建） |
 | `aliases.json` | 用户别名/绰号 | 可（会重建模板，自定义内容丢失） |
 | `arona_token.txt` / `arona_proxy.json` | arona 鉴权 | 见 [ARONA-AUTH.md](ARONA-AUTH.md) |
 
 ## arona 鉴权
 
 两种模式（直连 / 中转）、优先级、错误码与自检方式见 [ARONA-AUTH.md](ARONA-AUTH.md)。
+注意：上游已要求好友码接口（`friends/findRank`、`friends/refresh`、`friends/find` 等）必带 `server` 参数，本插件已全部适配。
 
 ## 启动与预热
 
-插件 `initialize()` 只排后台任务，不阻塞 AstrBot 启动。加载后日志应出现：
+插件 `initialize()` 只排后台任务，不阻塞 AstrBot 启动；卸载或重载时 `terminate()` 会优雅取消所有后台任务并停止卡片预构建线程。加载后日志应出现：
 
 ```
 [ba_wiki] 已排入启动预热任务：SchaleDB 检查 + kivo 名字缓存同步
-[ba_wiki] 已排入后台任务：同步 kivo 名字缓存（首次约 2 分钟，不阻塞查询）
+[ba_wiki] 已排入字体检查任务（缺失才下载）
 [ba_wiki] kivo 名字缓存就绪：<N> 条 -> <data>/kivo_students.json
+[ba_wiki] 综合卡片预构建完成：总计 <N>，新生成 <M>，跳过 <K>，失败 0，耗时 <T>s
 ```
 
 | 时机 | 动作 | 预期 |
 |---|---|---|
 | 插件加载 | SchaleDB 条件检查（`If-None-Match`） | 上游未变则一次 304，零下载 |
-| 插件加载后（后台） | kivo 全量抓取 | 约 2 分钟；期间显示名回落 SchaleDB |
-| 每 24h | kivo 重抓 | 后台进行，不阻塞查询 |
+| 插件加载后（后台） | kivo 并发抓取（`page_size=100` + 4 线程） | 十余秒完成；不阻塞查询 |
+| 数据就绪 / 变更后（后台） | 综合卡片增量预构建（`concurrency=2`） | 仅重绘新增或哈希变化的角色，未变角色毫秒跳过 |
 
-不想等预热可手动全量同步（SchaleDB + kivo）：
+也可手动全量同步（SchaleDB + kivo）：
 
 ```bash
 cd <AstrBot>/data/plugins/astrbot_plugin_ba_wiki
 <python> sync_data.py
 ```
 
-`<python>` 用运行 AstrBot 的解释器（例如 venv 里的 `python`）。
-
 ## 验收
 
 | # | 操作 | 期望 |
 |---|---|---|
-| 1 | 面板插件页 | 插件已启用，无加载失败 |
-| 2 | 工具列表 | `query_ba_skill` / `query_ba_raid_team` / `query_ba_assist` / `query_ba_player` / `search_ba_guide` 都在 |
-| 3 | `/ba 若藻 ns` | 普通技能各等级数值 |
-| 4 | `/ba 大决战` | 当前赛期 + 各甲配队 + 来源行 |
-| 5 | `/ba 借 若藻 5星` | 分页抬头 + 好友码 |
-| 5b | `/ba 面板 若藻` | Lv90/5★ 口径 + 生命/攻击/防御等数值 |
-| 6 | `/ba 下页` | 页码 +1，条件不变 |
-| 7 | `/ba 攻略 国服 大决战 大蛇` | B 站标题 + 链接 |
+| 1 | 面板插件页 | 插件已启用，版本 `0.9.0`，无加载失败 |
+| 2 | 工具列表 | 15 个工具全部注册并绑定（含 `query_ba_student_card` / `query_ba_total_assault` / `query_ba_student_info` 等） |
+| 3 | `@机器人 若藻` 或 `/ba 卡片 若藻` | 秒发高清综合卡片长图（无方块乱码）；`/ba 卡片 状态` 显示已就绪数 |
+| 4 | `/ba 若藻 ns` / `若藻ns` | 普通技能逐级数值；免斜杠不重复触发、不消耗 LLM Token |
+| 5 | `/ba 面板 爱丽丝（临战）` | 清晰分块输出 **【局外面板】** 与 **【局内面板】** 及变化项 |
+| 6 | `/ba 总力战` / `/ba 大决战 B服` | 档线 + 通关人数/配队 + 来源行 |
+| 7 | `/ba 借 若藻 5星` → `下页` | 分页抬头 + 好友码，翻页成功且条件/区服不变 |
+| 8 | `/ba 查玩家 <好友码> [区服]` | 玩家档案与助战位（字母数字好友码 + 必带 `server`） |
+| 9 | `/ba 档案 若藻` / `/ba 礼物 若藻` / `/ba boss 大蛇` / `/ba 日程 日服` | B/C/D 组返回准确中文数据 |
+| 10 | `/ba 攻略 国服 大决战 大蛇` | B 站标题 + 链接 |
 
 ## 配置项
 
@@ -94,63 +98,41 @@ cd <AstrBot>/data/plugins/astrbot_plugin_ba_wiki
 
 | 项 | 默认 | 说明 |
 |---|---|---|
+| `fuzzy.enable` | 开 | 免斜杠泛指令查询（命中截断 LLM） |
+| `fuzzy.group_require_wake` | 开 | 群聊需 `@机器人` 或唤醒词触发（私聊免 `@`） |
+| `fuzzy.bare_student` | 开 | 纯角色名直出高清综合卡片 |
+| `card.include_review_card` | 开 | 综合卡片顶部拼接测评卡 |
+| `card.prebuild` | 开 | 后台自动按角色哈希增量预构建全部角色卡片 |
+| `assist.default_max_friends` | 45 | 助战查询默认好友数上限（≤ N，填 0 不限） |
+| `assist.ask_type_if_missing` | 开 | 借学生未指明玩法类型时主动追问 5 种玩法（关闭则默认总力战） |
+| `review.enable` | 开 | 角色测评卡（`/ba 测评` + 发图工具） |
 | `font.auto_download` | 开 | 启动时检查 CJK 字体，缺失自动补 |
-| `font.mirror_prefix` | 空 | 字体下载反代前缀 |
-
-别名表见插件 README 的「别名表」一节。
+| `font.mirror_prefix` | 空 | 字体下载自定义反代前缀（如 `https://ghfast.top`，留空走内置镜像） |
 
 ## 常见问题
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 插件列表里没有它 | 目录多套了一层 / `metadata.yaml` 丢失 | 确认 `plugins/astrbot_plugin_ba_wiki/main.py` 存在，看日志里的 ImportError |
-| 插件在但工具没注册 | 加载异常 | 日志搜 `[ba_wiki]`；确认 AstrBot 版本支持工具绑定 |
-| 报 `code 4002` / `4003` / `4005` / `4007` | arona 侧 | 见 [ARONA-AUTH.md](ARONA-AUTH.md) 的错误码表 |
-| 日服 / 国际服查不到大决战 | 上游只有国服有榜单 | 赛期列表全服通用，榜单不做跨服凑数 |
+| 群里不 `@` 机器人没反应 | `fuzzy.group_require_wake` 默认开启防刷屏 | `@机器人` 提问，或在插件设置关闭该开关 |
+| 报 `code 4002` / `4003` / `4005` / `4007` | arona 侧 | 见 [ARONA-AUTH.md](ARONA-AUTH.md) |
+| 查玩家提示好友码错误 | 传了昵称或区服不对 | 好友码为字母数字串（如 `abcd123`），且需核对区服 |
 | `/ba 下页` 提示没有可翻页查询 | 会话超时（10 分钟） | 重新发 `/ba 借 ...` |
-| 本地数据缺失且下载失败 | 出不了网到 `schaledb.com` | 检查网络；或先跑 `sync_data.py` |
-| 重启后一直没生成 `kivo_students.json` | 后台任务未完成 / `initialize()` 未触发 / 出网失败 | 看上面三行日志；缺失就手动跑 `sync_data.py` |
 | 中文变方块（▯▯▯），数字英文正常 | 宿主机无 CJK 字体 | 见下节 |
 
 ## 文本转图片时的中文字体
 
-AstrBot 的本地 T2I 用 Pillow 渲染，按固定候选路径找 CJK 字体；一个都找不到时退回 `DejaVuSans.ttf`
-（只有拉丁字形），中文即变方块。**与插件无关**：插件输出始终是 UTF-8。
-
-优先候选路径：
+AstrBot 的本地 T2I 与本插件的综合卡片渲染都依赖完整 CJK 字体：
 
 ```
 <AstrBot data>/font.ttf          # 数据目录根，优先级最高
+<AstrBot data>/font-bold.ttf     # 粗体面
 /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
 ```
 
-插件自带自愈：启动时检查 `<data>/font.ttf` 与 `<data>/font-bold.ttf`，缺失或字形不全才装；
-也可手动触发（插件页「字体」标签，或 `/ba 字体 修复`）。
-
-手动方案（自愈失败时）：
-
-```bash
-sudo apt install -y fonts-noto-cjk && sudo fc-cache -fv
-# 或直接把字体放进 AstrBot 数据目录
-sudo cp /path/to/NotoSansCJK-Regular.ttc <AstrBot>/data/font.ttf
-sudo cp /path/to/NotoSansCJK-Bold.ttc    <AstrBot>/data/font-bold.ttf
-sudo systemctl restart astrbot
-```
+插件自带自愈：启动时检查 `<data>/font.ttf` 与 `<data>/font-bold.ttf` 并做位图字形自检，缺失或残缺才补装；配置 `font.mirror_prefix` 会优先走自定义反代再回退内置镜像。也可在插件页「字体」标签或 `/ba 字体 修复` 手动触发。
 
 > 不要用 `DroidSansFallbackFull.ttf` 这类只有 CJK、没有拉丁的 fallback 字体：数字与英文会变方块。
-
-校验当前生效的字体：
-
-```bash
-<python> - <<PY
-from astrbot.core.utils.t2i.local_strategy import FontManager
-for bold in (False, True):
-    f = FontManager.get_font(28, bold=bold)
-    print(("[BOLD] " if bold else "[REG ] ") + str(getattr(f, "path", "?")))
-PY
-```
-
-两行都应指向 Noto Sans CJK 或 `<AstrBot>/data/font.ttf`；指向 `DejaVuSans.ttf` 就会出方块。
 
 ## 升级与回滚
 

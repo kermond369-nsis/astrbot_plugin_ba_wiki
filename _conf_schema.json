@@ -1,4 +1,67 @@
 {
+  "fuzzy": {
+    "description": "免斜杠泛指令查询",
+    "type": "object",
+    "hint": "无需记 /ba 前缀，直接发「若藻面板」「借水星野」「这期总力战」即可秒回（命中直接截断 LLM，零 Token 消耗；闲聊静默放行）。",
+    "items": {
+      "enable": {
+        "description": "启用免斜杠泛指令查询",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后仅响应 /ba 指令和 LLM 工具调用。"
+      },
+      "group_require_wake": {
+        "description": "群聊需 @机器人 或唤醒词才触发",
+        "type": "bool",
+        "default": true,
+        "hint": "默认开启（群里需 @机器人 或带唤醒词才触发，防刷屏）；私聊始终免 @ 直出。"
+      },
+      "bare_student": {
+        "description": "直接发送学生名时输出综合卡片",
+        "type": "bool",
+        "default": true,
+        "hint": "默认开启：发送纯角色名（如 @机器人 若藻 或私聊发 满（礼服））直接出高清综合卡片长图。"
+      }
+    }
+  },
+  "card": {
+    "description": "角色综合卡片（高清出图）",
+    "type": "object",
+    "hint": "发送角色名或 /ba 卡片 <角色> 时生成高清综合数据卡片长图（含档案、材料、装备设计图、完整技能、专武、礼物、家具等）。",
+    "items": {
+      "include_review_card": {
+        "description": "卡片顶部自动拼接测评卡",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后若该角色有 gamekee 角评卡，会自动等宽拼接在综合卡片最上方；无测评卡的角色自动跳过。"
+      },
+      "prebuild": {
+        "description": "后台自动预生成全部角色成品卡片",
+        "type": "bool",
+        "default": true,
+        "hint": "启动及上游数据（SchaleDB / kivo / 测评卡）更新后在后台按角色哈希增量预拼接并写入 SQLite 索引库（cards_index.db），命中时零计算秒发图。"
+      }
+    }
+  },
+  "assist": {
+    "description": "助战 / 好友码查询",
+    "type": "object",
+    "hint": "查询助战好友码时的默认筛选条件与玩法类型追问设置。",
+    "items": {
+      "default_max_friends": {
+        "description": "默认好友数上限（≤ N）",
+        "type": "int",
+        "default": 45,
+        "hint": "助战/好友码查询默认只显示好友数 ≤ 该值的玩家，避免查到满好友；填 0 表示默认不限。"
+      },
+      "ask_type_if_missing": {
+        "description": "未指定玩法类型时主动追问",
+        "type": "bool",
+        "default": true,
+        "hint": "借学生未指明玩法类型时，主动追问要总力战/战术考试/无限制决战/占领战/全部；关掉则默认按总力战直接查。"
+      }
+    }
+  },
   "review": {
     "description": "角色测评卡",
     "type": "object",

@@ -1,14 +1,15 @@
 name: astrbot_plugin_ba_wiki
 display_name: 蔚蓝档案数值查询
 author: kermond369-nsis
-version: 0.8.0
-desc: BA 角色技能数值与完整面板（等级/星级/装备/专武/能力解放）、大决战榜单前列真实配队（什亭之匣）、B 站攻略视频链接；支持七语言名称与绰号，输出国服译名。
+version: 0.9.0
+desc: BA 全能查询插件：高清综合卡片图（SQLite 索引预生成）、技能与局外/局内双面板、总力战/大决战档线配队、助战与好友码查询刷新、养成材料/礼物/碎片/召唤物/生日/Boss/日程/筛选/对比、测评卡与 B 站攻略；支持免斜杠泛指令与七语言绰号。
 repo: https://github.com/kermond369-nsis/astrbot_plugin_ba_wiki
-short_desc: BA 数值面板 + 大决战配队 + 攻略视频
+short_desc: BA 综合卡片 + 双面板 + 总力/大决战 + 养成图鉴 + 免斜杠查询
 category: 工具
 tags:
   - 蔚蓝档案
   - BA
   - 游戏
   - 数值查询
+  - 图鉴卡片
   - 攻略视频

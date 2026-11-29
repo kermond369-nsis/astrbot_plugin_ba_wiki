@@ -1,176 +1,79 @@
-# astrbot_plugin_ba_wiki —— 蔚蓝档案数值查询
+# astrbot_plugin_ba_wiki —— 内部机制与实现说明
 
-给 AstrBot 的 Agent 一个**可信的 BA 数值源**，替代"让模型凭记忆报数字"。
+给 AstrBot 的 Agent 和群友一个**可信、极速的 BA 数据源**，替代"让模型凭记忆编数字"。
 
-## 它解决什么
+## 数据源与热缓存
 
-BA 群里问「若藻 NS 各等级倍率」，靠联网搜索拿到的是摘要、经常缺表格；靠模型记忆则会编数字。
-这个插件把 SchaleDB 的数据落到本地，**逐级取值，不经过模型猜测**。
+- **SchaleDB（`.min.json`）**：全部 10 张表（`students`、`names`、`equipment`、`items`、`furniture`、`stages`、`raids`、`summons`、`localization`、`config`）优先拉 `.min.json`（学生表从 5.2 MB 降至 1.7 MB，本地文件名仍保留 `students_zh.json` 兼容），并附线程安全 `(path, mtime_ns, size)` 进程内热缓存（热查询 < 0.02 ms，免重复 `json.load`）。
+- **kivo.wiki**：列表分页 `page_size=100`（52 页降至 6 页）+ 温和并发抓取详情（`max_workers=4` + 限流与重试），保留全部译名/绰号及 13 项扩展档案字段，24h 磁盘缓存 + `(path, mtime_ns, size)` 热缓存。
+- **arona.icu（什亭之匣）**：总力战综合、大决战档线与配队、助战分页、好友码详情/排名/刷新/历史；全部 `friends/*` 强制携带 `server`；滑动 5 分钟 + 256 条 LRU 缓存；`MIN_INTERVAL = 0.25s` 节流。
+- **gamekee 8.x 角评**：按学园抓取校委会攻略组角色评分卡，每周增量刷新，本地落盘发图。
+- **缓存目录**：`data/plugin_data/astrbot_plugin_ba_wiki/`
+  - `students_zh.json`、`names.json`、`meta.json`、`equipment_zh.json` 及按需表
+  - `kivo_students.json`
+  - `review_cards.json`、`review_cards/`
+  - `cards_index.db`、`cards_prebuilt/`、`card_assets/`
+  - `aliases.json`（用户别名表，兼容读取旧 `nicknames.json`）
 
-## 数据来源
-
-- 数值：SchaleDB `students.json`，社区维护，随游戏版本更新
-- 名字：kivo.wiki（三套中文名 + 官方绰号），按 SchaleDB Id 挂到每个学生上
-- 缓存目录：`data/plugin_data/astrbot_plugin_ba_wiki/`
-  - `students_zh.json` —— 国服简体的技能数据（约 5MB）
-  - `names.json` —— 七种语言的名称表
-  - `meta.json` —— ETag 与上次检查时间
-  - `kivo_students.json` —— kivo 全量缓存（24h，约 350KB）
-  - `aliases.json` —— 别名/绰号表（可自己编辑）
-- 手动全量同步（SchaleDB + kivo）：在插件目录执行 `<python> sync_data.py`
-
-## 追新机制（不止"7 天过期"）
-
-上游 `schaledb.com` 返回 `ETag`，所以可以做到**只在真的变了的时候才下载**：
+## 追新机制（ETag 条件请求）
 
 | 情况 | 行为 | 成本 |
 |---|---|---|
-| 距上次检查 < 1 小时 | 什么都不做 | 0 |
+| 距上次检查 < 1 小时 | 什么都不做（热缓存直接返回，不写 `meta.json`） | 0 |
 | 距上次检查 ≥ 1 小时 | 带 `If-None-Match` 条件请求 | 一次 304，**零下载** |
-| 上游 ETag 变了（有新角色/改数值） | 下载新数据 + 重建七语言名称表 | 一次 5MB |
-| 距文件修改 > 7 天（兜底） | 无条件全量下载 | 一次 5MB |
+| 上游 ETag 变了（有新角色/改数值） | 下载 `.min.json` + 重建七语言名称表（`zh` 直接复用已落盘文件）+ 触发综合卡片增量重构建 | 约 1.7 MB |
+| 距文件修改 > 7 天（兜底） | 无条件全量下载 | 约 1.7 MB |
 
-kivo 是另一条节奏：全量 510 条详情一次拉完（约 2 分钟），磁盘缓存 24h，
-**只在后台任务里刷新**，不会卡住查询。
+## 启动预热与优雅退出
 
-## 启动预热
+- `initialize()` 排入后台预热任务（SchaleDB 检查 → kivo 后台同步 → 测评卡同步 → 综合卡片增量预构建）及字体检查任务，立刻返回不阻塞 AstrBot 启动。
+- `terminate()` 在卸载/重载时设置 `threading.Event` 停止信号并取消所有后台 `asyncio.Task`，避免僵尸线程或卡死退出。
+- 手动全量同步：`python sync_data.py`（同时同步 SchaleDB 与 kivo）。
 
-插件实现 `initialize()` —— AstrBot 在插件加载完会 `await` 它。里面只**排一个后台任务**，
-立刻返回，不拖慢 AstrBot 启动：
+## 综合卡片 SQLite 索引与增量预构建
 
-1. SchaleDB：做一次条件检查（上游没变就是 304，零下载；缺失则下载 5MB）
-2. kivo：缓存过期（24h）就重抓，约 2 分钟
+- `sources/card.py` 使用纯 Pillow 渲染高清 PNG 长图，在 `<data_dir>/cards_index.db` 中按 `(student_id, include_review)` 记录每个角色的 `card_code`、`source_hash`（综合角色数据 + 测评卡 URL/版本 + 渲染 Schema 版本）与成品图路径。
+- 收到查询时先查 `cards_index.db`：命中且哈希一致则零计算秒发图（`< 5ms`）；未命中或强制重绘时实时渲染并原子替换写入索引。
+- 后台 `prebuild_all(..., concurrency=2, stop_event=...)` 在启动及上游数据变更后自动扫描全部学生，未变角色直接跳过，仅重拼接数据变动或新上测评卡的角色。
 
-日志里能看到三行：
+## 局外 / 局内双面板
 
-```
-[ba_wiki] 已排入启动预热任务：SchaleDB 检查 + kivo 名字缓存同步
-[ba_wiki] 已排入后台任务：同步 kivo 名字缓存（首次约 2 分钟，不阻塞查询）
-[ba_wiki] kivo 名字缓存就绪：510 条 -> /path/to/plugin_data/.../kivo_students.json
-```
+`sources/stats.py` 提供 `compute_split(...)` 与 `compute(..., in_battle=...)`：
+- **局外（`lobby`）**：等级 + 星级 + 装备 + 爱用品 + 武器基础 + 好感（含 `FavorAlts`）+ 能力解放。
+- **局内（`battle`）**：局外基础上叠加 `Passive` / `ExtraPassive` / 专2 `WeaponPassive` 自 Buff、专3 最优地形升阶与前锋专4主属性克制 +10%。
+- **支援属性**：严格按 `is_support_student(record)`（`SquadType == "Support"`）判定，且仅由**局外面板**折算给前排。
 
-不想等这两分钟就手动跑一次全量同步：`python sync_data.py`（会同时同步 SchaleDB 与 kivo）。
+## 名字解析与泛指令路由
 
-## 多区服名称 + 官方绰号（核心特性）
+- `directory.py` 在 `load_all()` 中同时缓存 `bases` 基名表并将学生 ID 直接索引入 `index`，`_resolve_alias_target` 同时支持官方名、显示名、DevName 与 kivo 译名/绰号。
+- `fuzzy.py` 提供无副作用的 `parse_fuzzy(text, data_dir, has_page_state=..., allow_bare=...)`，把免斜杠自然短语翻译为 `/ba` 子命令交给 `commands.handle_ba` 分发，命中后 `event.stop_event()` 截断 LLM（0 Token）；裸学生名（`allow_bare=True`）默认路由至 `卡片 <角色>`；翻页词仅在 `has_page_state=True` 时命中；多角色开放对比与长句闲聊静默放行。
 
-七套 SchaleDB 名称共用同一批角色 ID，再叠加 kivo 的补充名：
-
-| 来源 | 提供什么 | 例（Aru） |
-|---|---|---|
-| SchaleDB `zh` | 通用中文（**不是**国服译名） | 阿露 |
-| SchaleDB `tw` | 国际服繁体 | 亞瑠 |
-| SchaleDB `en`/`jp`/`kr`/`th`/`vi` | 英/日/韩/泰/越 | Aru / アル / 아루 |
-| kivo `given_name_cn` | **国服译名**（显示用） | 爱露 |
-| kivo `nick_name` | 官方绰号（可多个，用「，」分隔） | 社长 |
-| `aliases.json` | 群里的私人叫法 | 藻哥 → 若藻 |
-
-**显示策略**
-
-- 国服已上线（`IsReleased[1]` 为真）→ kivo 国服译名，缺则 SchaleDB `zh`，例：**爱露**
-- 国服未上线 → kivo 中文全名 + （日文），例：**椎名纺（ツムギ）**
-- 形态（皮肤）用 SchaleDB 名字里的括号标签，例：**星野（泳装）**
-
-**匹配规则**（顺序即优先级）
-
-1. 精确 —— 七语言名 / kivo 三套中文与全名 / 官方绰号 / `aliases.json` / DevName / 角色 ID
-2. 形态词 + 基名 —— 允许跨语言混写：`水着星野`、`ホシノ水着`、`泳裝星野`
-3. 基名对得上、形态词不认识（`星野水`）→ 返回候选让用户选
-4. 全不中 → `suggest`，让模型先跟用户确认，**不许编数值**
-
-> 刻意**不做**「任意子串当命中」：那样 `星野水` 会被硬答成「星野」，等于默许拼错。
-
-## 别名表
-
-编辑 `aliases.json`（插件首次启动会自动生成模板）：
-
-```json
-{
-  "_说明": "键是群里的叫法，值是官方名（任意语言）/ 角色 ID / 显示名",
-  "藻哥": "若藻",
-  "石头": "10007"
-}
-```
-
-改完在插件页点「重载插件」生效。以 `_` 开头的键会被忽略，可以用来写注释。
-旧的 `nicknames.json` 仍兼容读取，但不再生成。
-
-## 槽位映射（最容易错的地方）
-
-SchaleDB 的槽位名和玩家说法不对应：
-
-| 玩家说法 | SchaleDB 槽位 | 说明 |
-|---|---|---|
-| EX 技能 | `Ex` | 有 cost，5 级 |
-| **普通技能 (NS)** | **`Public`** | ⚠️ **不是 `Normal`** |
-| 普通技能（专武强化） | `GearPublic` | 开专武后的加强版 |
-| 被动技能 | `Passive` | |
-| 辅助技能 (Sub) | `ExtraPassive` | |
-| 武器被动（专武） | `WeaponPassive` | |
-| 普通攻击 / 平A | `Normal` | 只有帧数据，**无数值** |
-
-写错这一层查出来的就是别的技能，这是本插件最核心的防错点。
-
-## 用法
-
-**模型自动调用**：工具 `query_ba_skill`（技能数值）与 `query_ba_stats`（角色面板）
-
-| 参数 | 说明 |
-|---|---|
-| `student` | 任意区服名称/绰号/ID：`若藻` / `Wakamo` / `ワカモ` / `水星野` / `10033` |
-| `skill` | `ex` / `ns` / `ns+` / `ps` / `sub` / `wp` / `普通攻击`，留空返回全部技能 |
-| `level` | 只返回某一级，0 = 全部 |
-
-**手动指令**
+## 目录结构
 
 ```
-/ba 若藻            全部技能
-/ba 若藻 ns         普通技能各等级数值
-/ba ワカモ ex        用日文名也行
-/ba 椎名纺          国服未上线角色也能查（显示为「椎名纺（ツムギ）」）
-/ba 面板 若藻       角色面板：生命/攻击/防御/治愈力/命中/闪避/暴击/射程
-/ba 面板 爱丽丝（临战）   默认满配（好感含全部皮肤，共 150）
-```
-
-## 结构
-
-```
-main.py      胶水（生命周期 / 工具绑定对齐 / /ba 接线）
-tools.py     5 个 LLM 工具（docstring 是模型路由契约）
-commands.py  /ba 分发
-directory.py 名字解析（判定链 + 显示策略）
-skills.py    技能数值（纯函数）
-render.py    所有输出文本
-sources/     schaledb.py（ETag 刷新 + 装备表）、kivo.py（补充名 + 绰号）、stats.py（面板数值）
-clients/     arona.py（什亭之匣）、bilibili.py（B 站搜索）
+main.py               AstrBot 胶水（生命周期 / terminate / 工具绑定 / /ba 与 fuzzy 监听）
+fuzzy.py              免斜杠泛指令解析与意图路由
+tools.py              15 个 LLM 工具定义与 payload 组装
+commands.py           /ba 全分支分发与参数解析
+directory.py          多语言 + kivo + 别名解析与显示策略
+skills.py             技能槽位映射与逐级数值展开
+render.py             全部文本渲染
+sources/
+  schaledb.py         SchaleDB 10 表按需缓存 + mtime 内存缓存
+  kivo.py             kivo 并发抓取 + 扩展档案字段 + mtime 内存缓存
+  stats.py            局外/局内双面板与支援属性引擎
+  wiki_queries.py     B/C/D 组 10 项百科查询
+  card.py             Pillow 高清综合卡片 + SQLite 索引与增量预构建
+  reviewcard.py       gamekee 角评卡索引与图片缓存
+  font.py             CJK 字体自检与 mirror_prefix 镜像下载
+clients/
+  arona.py            什亭之匣全接口（总力战/大决战/助战/好友码）
+  bilibili.py         B 站攻略搜索
 ```
 
 ## 自检 / 回归
 
 ```bash
-python -m compileall -q astrbot_plugin_ba_wiki
-python tests/selfcheck.py      # 114 项：加载/绑定/契约/数据源/kivo/解析/显示/指令
+python -m compileall -q .
+python tests/selfcheck.py
 ```
-
-`tests/golden.md` 是人工对照表，`tests/selfcheck.py` 把其中可自动化的部分都覆盖了。
-
-## 解析示例
-
-```
-若藻/Wakamo/ワカモ/わかも/와카모/10033  → 若藻（国服译名）
-阿露/爱露/亞瑠/Aru/アル/아루             → 爱露
-水星野（kivo 官方绰号）                  → 星野（泳装）
-星野水（形态词不认识）                    → 候选：星野（泳装）、星野（临战）、星野
-若澡                                     → 未命中，suggest: 若藻、若藻（泳装）
-椎名纺 / ツムギ / 紬                     → 椎名纺（ツムギ）
-```
-
-## 已知限制
-
-- 只有数值与描述，没有立绘、好感剧情、装备推荐
-- kivo 覆盖 278/278（按 Id），但它自己的条目数（510）会随皮肤增长，缓存 24h 内可能落后一天
-- 国服未上线角色的数值仍来自 SchaleDB（可能先于国服开放），不判断区服上线状态
-- 若开启「文字转图片」，中文显示依赖宿主机 CJK 字体：缺字体会变成 ▯▯▯（数字/英文/符号正常）。
-  **插件会自己处理**：启动时后台检查 `<astrbot>/data/font.ttf`（AstrBot 字体候选表第一位），
-  缺失或字形不全才下载 Noto Sans CJK 并做位图自检。手动触发：插件页「字体」→「下载 / 修复字体」，
-  或 `/ba 字体 修复`。**不要用 `DroidSansFallbackFull.ttf` 这类 fallback 字体**：没有拉丁字形，
-  会让数字/英文变方块，自检会拒绝这类字体。与本插件无关，插件输出始终是 UTF-8。

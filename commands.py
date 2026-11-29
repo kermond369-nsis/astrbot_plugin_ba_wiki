@@ -1,8 +1,7 @@
-"""指令分发层：/ba 的 借 / 翻页 / 大决战 / 攻略 / 技能 五个分支。
+"""指令分发层：/ba 的全部子命令分发（与 fuzzy.py 共用同一入口）。
 
-入口只有 handle_ba(plugin, event)。它复用插件实例上的 _resolve_student /
-_assist_page / _state_set / _state_get / _raid_team / _query / _name_of，
-自己不持有状态，也不保存任何输出文案（文案全在 render.py）。
+入口为 handle_ba(plugin, event, text_override=None)。它复用插件实例上的
+查询与状态方法，自己不持有状态，也不保存输出文案（文案全在 render.py）。
 """
 
 from __future__ import annotations
@@ -12,23 +11,104 @@ import re
 
 from astrbot.api.event import AstrMessageEvent
 
-from . import render
+from . import directory, render, skills
 from .clients import arona, bilibili
+
+_BA_PREFIX_RE = re.compile(r"^[Bb][Aa](?:\s+|$)")
+_TIER_WORDS = {
+    "一档": 1, "1档": 1, "榜首": 1,
+    "二档": 20001, "2档": 20001,
+    "三档": 120001, "3档": 120001,
+}
+_SEASON_TOKEN_RE = re.compile(r"^(?:[sS](\d{1,3})|第?(\d{1,3})期)$")
+_TOP_TOKEN_RE = re.compile(r"^(?:前|top)(\d{1,2})$", re.IGNORECASE)
+_FRIEND_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
+_SERVER_LOWER_WORDS = {k.lower() for k in arona.SERVER_KEYWORDS}
+
+_EXACT_SLOT_ALIASES = {k.lower().replace(" ", "") for k in skills.SLOT_ALIASES} | {
+    "专武技能", "ns技能", "ps技能", "sub技能", "wp技能", "普攻",
+}
+_SLOT_NORMALIZE = {
+    "专武技能": "wp",
+    "ns技能": "ns",
+    "ps技能": "ps",
+    "sub技能": "sub",
+    "wp技能": "wp",
+    "普攻": "普通攻击",
+}
+_LEVEL_TOKEN_RE = re.compile(r"^(?:[Ll][Vv]\.?)?(\d{1,2})级?$")
+_COMBINED_SLOT_LV_RE = re.compile(
+    r"^(ex|ns\+|ns|ps|sub|wp|大招|被动|辅助|专武|普通技能\+|普通技能)\s*(?:[Ll][Vv]\.?)?(\d{1,2})级?$",
+    re.IGNORECASE,
+)
+
+
+_ASSIST_NUM_CHOICES = {
+    "1": 0, "①": 0, "一": 0,
+    "2": 1, "②": 1, "二": 1,
+    "3": 2, "③": 2, "三": 2,
+    "4": 3, "④": 3, "四": 3,
+    "5": 4, "⑤": 4, "五": 4,
+}
+
+
+def parse_assist_type_reply(text: str) -> int | None:
+    """解析用户对「借哪种玩法助战」追问的回复：支持 1~5 或玩法名，未命中返回 None。"""
+    clean = re.sub(r"[？?！!。．.~～、,，\s]+$", "", (text or "").strip()).strip()
+    if not clean:
+        return None
+    bare = clean.rstrip(".．、)")
+    choices = getattr(
+        arona,
+        "ASSIST_TYPE_CHOICES",
+        ((2, "总力战（含大决战）"), (15, "战术考试"), (24, "无限制决战（制约解除）"), (11, "占领战"), (0, "全部")),
+    )
+    if bare in _ASSIST_NUM_CHOICES:
+        idx = _ASSIST_NUM_CHOICES[bare]
+        if 0 <= idx < len(choices):
+            return int(choices[idx][0])
+    left, atype = arona.extract_assist_type(clean)
+    if atype is not None:
+        for w in ("助战", "的", "类型", "吧", "啊", "呀", "谢谢", "感谢"):
+            left = left.replace(w, " ")
+        if not left.strip():
+            return int(atype)
+    return None
 
 
 def parse_assist_query(text: str) -> tuple[str, dict]:
-    """从自由文本里拆出练度下限与剩余的学生名。
+    """从自由文本里拆出练度下限、好友数上限与剩余的学生名。
 
     支持（任意顺序、可任意组合）：
-        5星 / 5★    -> min_star
-        Lv90 / 90级 -> min_level
-        专2 / 专武2  -> min_weapon_star
-        EX5         -> min_ex_level
+        5星 / 5★            -> min_star
+        Lv90 / 90级         -> min_level
+        专2 / 专武2          -> min_weapon_star
+        EX5                 -> min_ex_level
+        好友<=40 / 好友≤35 / 好友数<=40 / 好友40 / 好友数40以下 -> max_friend_count=40
+        好友<40 / 好友小于40                                   -> max_friend_count=39
+        好友不限 / 不限好友 / 满好友                            -> max_friend_count=0（显式不限）
 
-    这些都是「至少」语义，由接口原生支持（不是拿回来自行过滤）。
+    练度过滤都是「至少」语义，好友数是「至多（≤）」语义。
     """
     t = text or ""
     out: dict = {}
+
+    m = re.search(r"(?:不限好友数?|好友数?不限|包含满好友|含满好友|满好友)", t)
+    if m:
+        out["max_friend_count"] = 0
+        t = t.replace(m.group(0), " ")
+    else:
+        m = re.search(r"好友数?\s*(?:<|＜|小于|少于|低于)\s*(\d{1,2})\s*(?:人|个)?", t)
+        if m:
+            out["max_friend_count"] = max(0, int(m.group(1)) - 1)
+            t = t.replace(m.group(0), " ")
+        else:
+            m = re.search(r"好友数?\s*(?:<=|≤|不超过|不大于|最多|上限)?\s*(\d{1,2})\s*(?:人|个)?(?:以下|以内)?", t)
+            if not m:
+                m = re.search(r"(\d{1,2})\s*(?:个|名)?好友(?:以下|以内)", t)
+            if m:
+                out["max_friend_count"] = max(0, min(int(m.group(1)), 50))
+                t = t.replace(m.group(0), " ")
 
     m = re.search(r"(\d)\s*[星★]", t)
     if m:
@@ -59,9 +139,10 @@ def parse_assist_query(text: str) -> tuple[str, dict]:
 
 
 def parse_stats_query(text: str) -> tuple[str, dict]:
-    """从「面板」参数里拆出口径：Lv90 / 5星 / T10 / 能力解放25 / 无专武。
+    """从「面板」参数里拆出口径：Lv90 / 5星 / T10 / 能力解放25 / 无爱用品 / 无专武。
 
-    未给出的项不放进 opts，由插件默认口径决定（Lv90、5★、国服上限装备、专武开、能力解放 25）。
+    未给出的项不放进 opts，由插件默认口径决定（Lv90、5★、专4/武器60、T10/T10/T10、
+    爱用品有即计入、好感吃满含皮肤、能力解放25、技能10）。
     """
     t = text or ""
     out: dict = {}
@@ -115,21 +196,250 @@ def parse_stats_query(text: str) -> tuple[str, dict]:
         out["ue_tier"] = int(m.group(1))
         t = t.replace(m.group(0), " ")
 
-    for pat in (r"技能全满", r"全满"):
+    if "满级" in t:
+        out.setdefault("level", 90)
+        t = t.replace("满级", " ")
+
+    for pat in (r"技能全满", r"全满", r"满配"):
         t = re.sub(pat, " ", t)
 
-    for word in ("无爱用品", "不带爱用品", "无专武", "不带专武"):
+    for word in ("无爱用品", "不带爱用品"):
         if word in t:
             out["favorite_item"] = False
+            t = t.replace(word, " ")
+
+    for word in ("无专武", "不带专武"):
+        if word in t:
+            out["weapon_level"] = 0
+            out["ue_tier"] = 0
             t = t.replace(word, " ")
 
     return " ".join(t.split()), out
 
 
-async def handle_ba(plugin, event: AstrMessageEvent):
-    """把一条 /ba 指令翻译成要回给用户的消息（async generator）。"""
-    text = (event.message_str or "").strip()
-    if text.lower().startswith("ba"):
+def parse_skill_query(parts: list[str]) -> tuple[str, str, int | None]:
+    """从 `/ba` 默认分支参数里解析 (角色名, 技能槽位, 技能等级)。
+
+    支持带空格英文名（如 `Swimsuit Hoshino ex`、`Hoshino (Swimsuit)`、`Hoshino (Swimsuit) ex 3`）：
+    优先从尾部剥离合法等级（1~10）与精确匹配的技能槽位，剩余拼回完整角色名。
+    """
+    tokens = [p for p in (parts or []) if p]
+    if not tokens:
+        return "", "", None
+
+    skill = ""
+    level: int | None = None
+
+    if len(tokens) >= 2:
+        m_lv = _LEVEL_TOKEN_RE.match(tokens[-1])
+        if m_lv:
+            lv = int(m_lv.group(1))
+            if 1 <= lv <= 10:
+                level = lv
+                tokens.pop()
+
+    if len(tokens) >= 2:
+        tail_key = tokens[-1].lower().replace(" ", "")
+        if tail_key in _EXACT_SLOT_ALIASES:
+            skill = _SLOT_NORMALIZE.get(tail_key, tokens[-1])
+            tokens.pop()
+        elif level is None:
+            m_comb = _COMBINED_SLOT_LV_RE.match(tokens[-1])
+            if m_comb:
+                lv = int(m_comb.group(2))
+                if 1 <= lv <= 10:
+                    raw_sk = m_comb.group(1).lower()
+                    skill = _SLOT_NORMALIZE.get(raw_sk, raw_sk)
+                    level = lv
+                    tokens.pop()
+
+    if skill and level is None and len(tokens) >= 2:
+        m_lv = _LEVEL_TOKEN_RE.match(tokens[-1])
+        if m_lv:
+            lv = int(m_lv.group(1))
+            if 1 <= lv <= 10:
+                level = lv
+                tokens.pop()
+
+    return " ".join(tokens), skill, level
+
+
+def parse_raid_args(parts: list[str]) -> tuple[int, int | None, int, int]:
+    """解析总力战 / 大决战参数，返回 (server_id, season, tier, top_n)。"""
+    rest, srv = arona.extract_server(" ".join(parts))
+    sid = srv or 1
+    season: int | None = None
+    tier = 1
+    top_n = 3
+    for p in rest.split():
+        if p in _TIER_WORDS:
+            tier = _TIER_WORDS[p]
+            continue
+        m_top = _TOP_TOKEN_RE.match(p)
+        if m_top:
+            top_n = max(1, min(int(m_top.group(1)), 10))
+            continue
+        m_sea = _SEASON_TOKEN_RE.match(p)
+        if m_sea:
+            season = int(m_sea.group(1) or m_sea.group(2))
+            continue
+        if p.isdigit():
+            val = int(p)
+            if val >= 1000:
+                tier = val
+            elif val >= 1 and season is None:
+                season = val
+    return sid, season, tier, top_n
+
+
+_FILTER_BULLET = {
+    "爆炸": "爆炸", "爆发": "爆炸", "红": "爆炸", "红攻": "爆炸", "explosion": "爆炸",
+    "贯通": "贯通", "黄": "贯通", "黄攻": "贯通", "pierce": "贯通",
+    "神秘": "神秘", "蓝": "神秘", "蓝攻": "神秘", "mystic": "神秘",
+    "振动": "振动", "紫": "振动", "紫攻": "振动", "sonic": "振动",
+}
+_FILTER_ARMOR = {
+    "轻型护甲": "轻型护甲", "轻甲": "轻型护甲", "轻装": "轻型护甲", "红甲": "轻型护甲", "light": "轻型护甲", "lightarmor": "轻型护甲",
+    "重型装甲": "重型装甲", "重甲": "重型装甲", "重装": "重型装甲", "黄甲": "重型装甲", "heavy": "重型装甲", "heavyarmor": "重型装甲",
+    "特殊装甲": "特殊装甲", "特甲": "特殊装甲", "蓝甲": "特殊装甲", "unarmed": "特殊装甲", "special": "特殊装甲",
+    "弹性装甲": "弹性装甲", "弹甲": "弹性装甲", "紫甲": "弹性装甲", "elastic": "弹性装甲", "elasticarmor": "弹性装甲",
+    "复合装甲": "复合装甲", "复合甲": "复合装甲", "composite": "复合装甲", "compositearmor": "复合装甲",
+}
+_FILTER_ROLE = {
+    "输出": "输出", "打手": "输出", "dps": "输出", "damagedealer": "输出",
+    "坦克": "坦克", "肉盾": "坦克", "tank": "坦克", "tanker": "坦克",
+    "治疗": "治疗", "奶妈": "治疗", "奶": "治疗", "healer": "治疗",
+    "辅助": "辅助", "拐": "辅助", "supporter": "辅助",
+    "战术支援": "战术支援", "载具": "战术支援", "vehicle": "战术支援", "ts": "战术支援",
+}
+_FILTER_SQUAD = {
+    "前锋": "前锋", "前排学生": "前锋", "主战": "前锋", "striker": "前锋", "main": "前锋",
+    "后援": "后援", "支援": "后援", "后排学生": "后援", "special": "后援", "support": "后援",
+}
+_FILTER_TERRAIN = {
+    "市区": "市区", "街区": "市区", "街道": "市区", "street": "市区",
+    "室外": "室外", "野外": "室外", "户外": "室外", "outdoor": "室外",
+    "室内": "室内", "屋内": "室内", "indoor": "室内",
+}
+_FILTER_ADAPT = {"ss": "SS", "s": "S", "a": "A", "b": "B", "c": "C", "d": "D"}
+_FILTER_SCHOOLS = {
+    "阿拜多斯": "阿拜多斯", "abydos": "阿拜多斯",
+    "阿里乌斯": "阿里乌斯", "arius": "阿里乌斯",
+    "格黑娜": "格黑娜", "gehenna": "格黑娜",
+    "百鬼夜行": "百鬼夜行", "百鬼": "百鬼夜行", "hyakkiyako": "百鬼夜行",
+    "千年": "千年", "千禧年": "千年", "millennium": "千年",
+    "红冬": "红冬", "redwinter": "红冬",
+    "山海经": "山海经", "shanhaijing": "山海经",
+    "srt": "SRT",
+    "三一": "三一", "圣三一": "三一", "trinity": "三一",
+    "瓦尔基里": "瓦尔基里", "valkyrie": "瓦尔基里",
+    "常盘台": "常盘台", "tokiwadai": "常盘台",
+    "栅川": "栅川", "sakugawa": "栅川",
+    "高原众": "高原众", "highlander": "高原众",
+    "狂猎": "狂猎", "wildhunt": "狂猎",
+    "奥德赛": "奥德赛", "odyssey": "奥德赛",
+    "其他": "其他", "etc": "其他",
+    "联动": "联动", "collab": "联动",
+}
+_FILTER_WEAPONS = {"ar", "smg", "sr", "sg", "hg", "mg", "gl", "rl", "mt", "rg", "ft"}
+_FILTER_LIMITED = {
+    "限定": "限定", "limited": "限定",
+    "常驻": "常驻", "regular": "常驻", "permanent": "常驻",
+    "fes": "FES", "周年": "FES", "unique": "FES",
+    "活动": "活动", "赠送": "活动", "event": "活动",
+    "档案": "档案招募", "档案招募": "档案招募",
+}
+
+
+def parse_filter_query(parts: list[str]) -> dict:
+    """把 `/ba 筛选 神秘 室内 SS 输出` 这类自由条件拆成 wiki_queries.filter_students 参数。"""
+    opts: dict = {}
+    for raw in parts:
+        tok = raw.strip()
+        if not tok:
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if k in ("bullet", "armor", "role", "squad", "school", "terrain", "min_adapt", "weapon", "limited"):
+                opts[k] = v
+                continue
+            if k == "limit" and v.isdigit():
+                opts["limit"] = max(1, min(int(v), 60))
+                continue
+        low = tok.lower()
+        if low in _FILTER_BULLET:
+            opts["bullet"] = _FILTER_BULLET[low]
+        elif low in _FILTER_ARMOR:
+            opts["armor"] = _FILTER_ARMOR[low]
+        elif low in _FILTER_ROLE:
+            opts["role"] = _FILTER_ROLE[low]
+        elif low in _FILTER_SQUAD:
+            opts["squad"] = _FILTER_SQUAD[low]
+        elif low in _FILTER_TERRAIN:
+            opts["terrain"] = _FILTER_TERRAIN[low]
+        elif low in _FILTER_ADAPT:
+            opts["min_adapt"] = _FILTER_ADAPT[low]
+        elif low in _FILTER_SCHOOLS:
+            opts["school"] = _FILTER_SCHOOLS[low]
+        elif low in _FILTER_WEAPONS:
+            opts["weapon"] = low.upper()
+        elif low in _FILTER_LIMITED:
+            opts["limited"] = _FILTER_LIMITED[low]
+        elif tok.isdigit():
+            opts["limit"] = max(1, min(int(tok), 60))
+    return opts
+
+
+def parse_compare_query(parts: list[str], data_dir: str = "") -> tuple[str, str, dict]:
+    """解析 `/ba 对比 <角色A> <角色B> [面板参数]`，支持带空格英文名。"""
+    rest, opts = parse_stats_query(" ".join(parts))
+    rest = rest.strip()
+    if not rest:
+        return "", "", opts
+
+    for sep in (r"\s+[vV][sS]\s+", r"\s*/\s*", r"\s+(?:和|与|跟)\s+"):
+        segs = re.split(sep, rest, maxsplit=1)
+        if len(segs) == 2 and segs[0].strip() and segs[1].strip():
+            return segs[0].strip(), segs[1].strip(), opts
+
+    toks = rest.split()
+    if len(toks) < 2:
+        return rest, "", opts
+    if len(toks) == 2:
+        return toks[0], toks[1], opts
+
+    if data_dir:
+        for i in range(1, len(toks)):
+            a = " ".join(toks[:i])
+            b = " ".join(toks[i:])
+            try:
+                if directory.resolve(data_dir, a).get("ok") and directory.resolve(data_dir, b).get("ok"):
+                    return a, b, opts
+            except Exception:  # noqa: BLE001
+                break
+    return toks[0], " ".join(toks[1:]), opts
+
+
+def parse_player_args(parts: list[str]) -> tuple[str, int]:
+    """安全解析 `(friend_code, server_id)`，避免区服匹配误删好友码中的字母。"""
+    code = ""
+    rest: list[str] = []
+    for p in parts:
+        if not code and p.lower() not in _SERVER_LOWER_WORDS and _FRIEND_CODE_RE.match(p):
+            code = p
+        else:
+            rest.append(p)
+    _left, srv = arona.extract_server(" ".join(rest))
+    return code, srv or 1
+
+
+async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None = None):
+    """把一条 /ba 指令（或泛指令翻译后的子命令）转成回复消息（async generator）。"""
+    raw = event.message_str if text_override is None else text_override
+    text = (raw or "").strip()
+    if text_override is None and _BA_PREFIX_RE.match(text):
         text = text[2:].strip()
     parts = text.split()
     if not parts:
@@ -137,50 +447,141 @@ async def handle_ba(plugin, event: AstrMessageEvent):
         return
 
     head = parts[0]
+    head_low = head.lower()
+
+    if head_low in ("帮助", "help", "?"):
+        yield event.plain_result(render.main_help())
+        return
 
     # 字体：检查/修复文本转图片用的 CJK 字体
-    if head in ("字体", "font", "字体修复"):
+    if head_low in ("字体", "font", "字体修复"):
         from .sources import font as font_src
 
         want_fix = any(p in ("修复", "下载", "fix", "download", "install") for p in parts[1:]) or head == "字体修复"
+        mirror_prefix = plugin._font_mirror_prefix() if hasattr(plugin, "_font_mirror_prefix") else ""
         try:
-            res = await asyncio.to_thread(font_src.ensure, getattr(plugin, "font_dir", plugin.data_dir), want_fix, None)
+            res = await asyncio.to_thread(
+                font_src.ensure,
+                getattr(plugin, "font_dir", plugin.data_dir),
+                want_fix,
+                None,
+                mirror_prefix=mirror_prefix,
+            )
         except Exception as exc:  # noqa: BLE001
             yield event.plain_result(f"字体检查失败：{exc}")
             return
         yield event.plain_result(render.font_report(res))
         return
 
-    # 借学生模式：查谁把这个学生挂助战，支持练度下限 + 分页 + 区服
-    if head in ("借", "助战", "assist"):
+    # 综合卡片：高清 PNG 长图（支持 /ba 卡片 状态、/ba 卡片 预生成、/ba 卡片 [重绘] <角色>）
+    if head_low in ("卡片", "图鉴", "card"):
+        rest_parts = parts[1:]
+        if not rest_parts:
+            yield event.plain_result(render.card_usage())
+            return
+        sub0 = rest_parts[0].lower()
+        if sub0 in ("状态", "进度", "status"):
+            res = await plugin._card_store_status()
+            if not res.get("ok", True) and res.get("reason"):
+                yield event.plain_result(render.card_failed(res))
+                return
+            yield event.plain_result(render.card_store_status(res))
+            return
+        if sub0 in ("预生成", "预构建", "全量生成", "prebuild"):
+            want_force = any(p.lower() in ("强制", "全量", "重绘", "force") for p in rest_parts[1:])
+            task = plugin._kick_card_prebuild(force=want_force, delay=0.0)
+            if task is None:
+                yield event.plain_result("后台预生成未能启动（当前没有可用事件循环）。")
+            else:
+                mode_s = "全量强制重绘" if want_force else "增量预构建"
+                yield event.plain_result(
+                    f"已启动综合卡片后台{mode_s}（仅处理新增/数据变动角色），"
+                    "稍后可发 /ba 卡片 状态 查看进度。"
+                )
+            return
+
+        force = False
+        cleaned: list[str] = []
+        for p in rest_parts:
+            if p.lower() in ("重绘", "刷新", "强制", "force", "refresh"):
+                force = True
+            else:
+                cleaned.append(p)
+        kw = " ".join(cleaned).strip()
+        if not kw:
+            yield event.plain_result(render.card_usage())
+            return
+        res = await plugin._student_card(kw, force=force)
+        if not res.get("ok"):
+            yield event.plain_result(render.card_failed(res))
+            return
+        path = res.get("image_path") or ""
+        if path:
+            yield event.image_result(path)
+        else:
+            yield event.plain_result(render.card_failed({"reason": "卡片生成结果缺少图片路径"}))
+        return
+
+    # 借学生模式：先拆区服 -> 再拆玩法类型 -> 再拆练度与好友数上限；缺失玩法且开启追问则暂存追问
+    if head_low in ("借", "助战", "assist"):
         rest, srv = arona.extract_server(" ".join(parts[1:]))
+        rest, atype = arona.extract_assist_type(rest)
         kw, filt = parse_assist_query(rest)
         if not kw:
             yield event.plain_result(render.assist_usage())
             return
+        if "max_friend_count" in filt:
+            if not filt["max_friend_count"]:
+                filt.pop("max_friend_count", None)
+        else:
+            default_mf = plugin._default_max_friends() if hasattr(plugin, "_default_max_friends") else 45
+            if default_mf > 0:
+                filt["max_friend_count"] = default_mf
         stu, err = await plugin._resolve_student(kw)
         if err:
             yield event.plain_result(err)
             return
+
+        umo = event.unified_msg_origin
+        if atype is None:
+            ask_type = plugin._assist_ask_type() if hasattr(plugin, "_assist_ask_type") else True
+            if ask_type and hasattr(plugin, "_pending_assist_set"):
+                plugin._pending_assist_set(umo, {
+                    "sid": int(stu["id"]),
+                    "name": stu["name"],
+                    "server": srv or 1,
+                    "filters": filt,
+                })
+                yield event.plain_result(render.assist_ask_type(stu["name"]))
+                return
+            atype = getattr(arona, "DEFAULT_ASSIST_TYPE", 2)
+        elif hasattr(plugin, "_pending_assist_pop"):
+            plugin._pending_assist_pop(umo)
+
         st = {
             "sid": int(stu["id"]), "name": stu["name"], "server": srv or 1,
-            "filters": filt, "page": 1, "total_pages": 1,
+            "echelon_type": int(atype), "filters": filt, "page": 1, "total_pages": 1,
         }
         try:
             res, new_st = await plugin._assist_page(st, 1)
-            plugin._state_set(event.unified_msg_origin, new_st)
+            plugin._state_set(umo, new_st)
             yield event.plain_result(render.assist_page(res, arona.ASSIST_PAGE_SIZE))
         except Exception as exc:  # noqa: BLE001
             yield event.plain_result(f"查询失败：{exc}")
         return
 
-    # 面板：角色自身数值（等级/星级/装备/专武/能力解放）
-    if head in ("面板", "属性", "数值", "stats", "stat"):
+    # 面板：角色自身数值（支持 /ba 面板、/ba 局外面板、/ba 局内面板）
+    if head_low in ("面板", "局外面板", "局内面板", "属性", "数值", "stats", "stat"):
+        mode = "both"
+        if head == "局外面板":
+            mode = "lobby"
+        elif head == "局内面板":
+            mode = "battle"
         kw, opts = parse_stats_query(" ".join(parts[1:]))
         if not kw:
             yield event.plain_result(render.stats_usage())
             return
-        res = await plugin._stats(kw, **opts)
+        res = await plugin._stats(kw, mode=mode, **opts)
         if not res.get("ok"):
             yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
             return
@@ -188,13 +589,13 @@ async def handle_ba(plugin, event: AstrMessageEvent):
         return
 
     # 翻页
-    if head in ("下页", "下一页", "next", "上页", "上一页", "prev"):
+    if head_low in ("下页", "下一页", "next", "上页", "上一页", "prev"):
         umo = event.unified_msg_origin
         st = plugin._state_get(umo)
         if not st:
             yield event.plain_result(render.no_page_state())
             return
-        delta = -1 if head in ("上页", "上一页", "prev") else 1
+        delta = -1 if head_low in ("上页", "上一页", "prev") else 1
         cur = int(st.get("page") or 1)
         tp = int(st.get("total_pages") or 1)
         target = cur + delta
@@ -209,25 +610,68 @@ async def handle_ba(plugin, event: AstrMessageEvent):
             yield event.plain_result(f"翻页失败：{exc}")
         return
 
-    # 大决战榜单模式：真实榜单前几名的配队
-    if head in ("大决战", "榜单", "raid"):
-        server_name = "国服"
-        top_n = 3
-        for p in parts[1:]:
-            if p in arona.SERVER_NAME.values():
-                server_name = p
-            elif p.isdigit():
-                top_n = max(1, min(int(p), 5))
-        sid = {v: k for k, v in arona.SERVER_NAME.items()}.get(server_name, 1)
-        res = await plugin._raid_team(sid, None, top_n, 1)
+    # 总力战综合查询：Boss、档线、各难度人数与榜首配队
+    if head_low in ("总力战", "总力", "total", "ta"):
+        sid, season, tier, top_n = parse_raid_args(parts[1:])
+        res = await plugin._total_assault(sid, season, top_n, tier)
+        if not res.get("ok"):
+            yield event.plain_result(render.raid_failed(res.get("reason")))
+            return
+        yield event.plain_result(render.total_assault_summary(res, plugin._name_of))
+        return
+
+    # 大决战榜单模式：档线 + 真实榜单配队
+    if head_low in ("大决战", "榜单", "raid"):
+        sid, season, tier, top_n = parse_raid_args(parts[1:])
+        res = await plugin._raid_team(sid, season, top_n, tier)
         if not res.get("ok"):
             yield event.plain_result(render.raid_failed(res.get("reason")))
             return
         yield event.plain_result(render.raid_teams(res, plugin._name_of))
         return
 
+    # 查玩家：按好友码与区服查询玩家档案 / 助战 / 排名
+    if head_low in ("查玩家", "玩家", "player"):
+        if not parts[1:]:
+            yield event.plain_result(render.player_usage())
+            return
+        code, sid = parse_player_args(parts[1:])
+        if not code:
+            yield event.plain_result(
+                "未识别到合法好友码：好友码是字母数字串（如 7 位 abcd123），不支持昵称查询。\n"
+                + render.player_usage()
+            )
+            return
+        res = await plugin._player_info(code, sid)
+        if not res.get("ok"):
+            yield event.plain_result(render.raid_failed(res.get("reason")))
+            return
+        yield event.plain_result(
+            render.player_detail(res, plugin._name_of, rank_res=res.get("rank_info"))
+        )
+        return
+
+    # 刷新好友码：向什亭之匣强制刷新玩家最新档案与助战
+    if head_low in ("刷新好友码", "刷新玩家", "refresh"):
+        if not parts[1:]:
+            yield event.plain_result(render.refresh_usage())
+            return
+        code, sid = parse_player_args(parts[1:])
+        if not code:
+            yield event.plain_result(
+                "未识别到合法好友码：好友码是字母数字串（如 7 位 abcd123）。\n"
+                + render.refresh_usage()
+            )
+            return
+        res = await plugin._refresh_friend(code, sid)
+        if not res.get("ok"):
+            yield event.plain_result(render.raid_failed(res.get("reason")))
+            return
+        yield event.plain_result(render.player_detail(res, plugin._name_of, refreshed=True))
+        return
+
     # 测评卡：发一张校委会攻略组做的角色评分卡（强度评级 / 就业场合 / 抽取建议）
-    if head in ("测评", "评测", "评价", "角评", "强度", "review"):
+    if head_low in ("测评", "评测", "评价", "角评", "强度", "review"):
         kw = " ".join(parts[1:]).strip()
         if not kw:
             yield event.plain_result(render.review_usage())
@@ -242,8 +686,139 @@ async def handle_ba(plugin, event: AstrMessageEvent):
         yield event.plain_result(render.review_caption(res))
         return
 
+    # B 组：角色档案 / 喜欢礼物 / 养成材料 / 困难本碎片 / 召唤物 / 近期生日
+    if head_low in ("档案", "资料", "profile"):
+        kw = " ".join(parts[1:]).strip()
+        if not kw:
+            yield event.plain_result(render.profile_usage())
+            return
+        res = await plugin._wiki_student_info(kw, "profile")
+        if not res.get("ok"):
+            yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
+            return
+        yield event.plain_result(render.student_profile(res))
+        return
+
+    if head_low in ("礼物", "好感礼物", "送礼", "gift", "gifts"):
+        kw = " ".join(parts[1:]).strip()
+        if not kw:
+            yield event.plain_result(render.gifts_usage())
+            return
+        res = await plugin._wiki_student_info(kw, "gifts")
+        if not res.get("ok"):
+            yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
+            return
+        yield event.plain_result(render.student_gifts(res))
+        return
+
+    if head_low in ("材料", "养成", "素材", "material", "materials"):
+        kw = " ".join(parts[1:]).strip()
+        if not kw:
+            yield event.plain_result(render.materials_usage())
+            return
+        res = await plugin._wiki_student_info(kw, "materials")
+        if not res.get("ok"):
+            yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
+            return
+        yield event.plain_result(render.student_materials(res))
+        return
+
+    if head_low in ("碎片", "神名文字", "困难本", "farm"):
+        kw = " ".join(parts[1:]).strip()
+        if not kw:
+            yield event.plain_result(render.farm_usage())
+            return
+        res = await plugin._wiki_student_info(kw, "farm")
+        if not res.get("ok"):
+            yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
+            return
+        yield event.plain_result(render.student_farm_stages(res))
+        return
+
+    if head_low in ("召唤物", "summon", "summons"):
+        kw, opts = parse_stats_query(" ".join(parts[1:]))
+        if not kw:
+            yield event.plain_result(render.summons_usage())
+            return
+        res = await plugin._wiki_student_info(
+            kw, "summons",
+            level=int(opts.get("level", 90)),
+            star=int(opts.get("star", 5)),
+        )
+        if not res.get("ok"):
+            yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
+            return
+        yield event.plain_result(render.student_summons(res))
+        return
+
+    if head_low in ("生日", "birthday", "birthdays"):
+        days = 14
+        for p in parts[1:]:
+            m_d = re.match(r"^(\d{1,2})天?$", p)
+            if m_d:
+                days = max(1, min(int(m_d.group(1)), 60))
+                break
+        res = await plugin._wiki_birthdays(days)
+        if not res.get("ok"):
+            yield event.plain_result(render.raid_failed(res.get("reason")))
+            return
+        yield event.plain_result(render.upcoming_birthdays(res))
+        return
+
+    # C 组：Boss 机制 / 活动与卡池日程
+    if head_low in ("boss", "首领"):
+        kw = " ".join(parts[1:]).strip()
+        if not kw:
+            yield event.plain_result(render.boss_usage())
+            return
+        res = await plugin._wiki_boss(kw)
+        if not res.get("ok"):
+            yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
+            return
+        yield event.plain_result(render.boss_info(res))
+        return
+
+    if head_low in ("日程", "活动", "卡池", "schedule"):
+        arg_text = " ".join(parts[1:]).strip()
+        _left, srv_id = arona.extract_server(arg_text)
+        srv_name = arona.SERVER_NAME.get(srv_id, arg_text or "国服") if srv_id else (arg_text or "国服")
+        res = await plugin._wiki_schedule(srv_name)
+        if not res.get("ok"):
+            yield event.plain_result(render.raid_failed(res.get("reason")))
+            return
+        yield event.plain_result(render.schedule_text(res))
+        return
+
+    # D 组：图鉴筛选 / 双角色面板对比
+    if head_low in ("筛选", "筛", "找学生", "filter"):
+        if not parts[1:]:
+            yield event.plain_result(render.filter_usage())
+            return
+        flt = parse_filter_query(parts[1:])
+        if not flt:
+            yield event.plain_result(render.filter_usage())
+            return
+        res = await plugin._wiki_filter(**flt)
+        if not res.get("ok"):
+            yield event.plain_result(render.raid_failed(res.get("reason")))
+            return
+        yield event.plain_result(render.filter_students(res))
+        return
+
+    if head_low in ("对比", "compare"):
+        a, b, opts = parse_compare_query(parts[1:], getattr(plugin, "data_dir", ""))
+        if not a or not b:
+            yield event.plain_result(render.compare_usage())
+            return
+        res = await plugin._wiki_compare(a, b, **opts)
+        if not res.get("ok"):
+            yield event.plain_result(render.skill_not_found(res.get("reason"), res.get("suggest")))
+            return
+        yield event.plain_result(render.compare_students(res))
+        return
+
     # 攻略模式：只给 B 站视频链接，不自己编排配队
-    if head in ("攻略", "作业", "guide"):
+    if head_low in ("攻略", "作业", "guide"):
         kw = " ".join(parts[1:]).strip()
         if not kw:
             yield event.plain_result(render.guide_usage())
@@ -255,9 +830,7 @@ async def handle_ba(plugin, event: AstrMessageEvent):
         yield event.plain_result(render.guide_text(kw, res.get("videos", [])))
         return
 
-    keyword = parts[0]
-    skill = parts[1] if len(parts) > 1 and not parts[1].isdigit() else ""
-    level = next((int(p) for p in parts[1:] if p.isdigit()), None)
+    keyword, skill, level = parse_skill_query(parts)
 
     result = await plugin._query(keyword, skill, level)
     if not result.get("ok"):
