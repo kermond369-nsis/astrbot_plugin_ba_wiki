@@ -1,21 +1,29 @@
 # -*- coding: utf-8 -*-
-"""测试用的 AstrBot 桩 + 插件加载器。
+"""测试用的 AstrBot 4.x 桩 + 插件加载器。
 
-不用真的 AstrBot，只复刻它影响本插件的两处行为：
+不用真的 AstrBot，精准复刻它影响本插件的核心行为（对齐实装 AstrBot 4.29.4）：
 
   1. 插件布局是 data/plugins/<目录名>/main.py，导入方式是
      __import__("data.plugins.<目录名>.main", fromlist=["main"])
 
-  2. LLM 工具只绑定 __module__ 等于插件主模块的 handler
+  2. LLM 工具与指令 handler 只绑定 __module__ 等于插件主模块的方法
      （astrbot/core/star/star_manager.py: ft.handler.__module__ == metadata.module_path）
-     这就是 main.py 里给 5 个工具对齐 __module__ 的原因。AstrBot 改了这条规则时，
-     bind_tools() 要同步改，selfcheck 才会继续有意义。
+
+  3. 指令组与权限装饰器注册严格复刻 astrbot/core/star/register/star_handler.py 的
+     get_handler_or_create() early-return 语义：
+     - @ba_group.command(...) 必须在内层先创建 handler（写入 extras_configs["sub_command"]=True），
+       @filter.permission_type(ADMIN) 必须在外层后附加权限过滤；
+     - 若装饰器顺序写反，extras_configs["sub_command"] 会真实丢失！
+
+  4. 独立设置面板：提供 Context.register_web_api、FakeAstrBotConfig（复刻顶层浅更新的
+     save_config / save_config_async）以及 astrbot.api.web.json_response 桩。
 
 数据目录放在 tests/.data/，首次运行会下载一次 SchaleDB，之后走缓存。
 """
 
 import functools
 import importlib
+import inspect
 import os
 import shutil
 import sys
@@ -37,10 +45,13 @@ DATA_ROOT = os.path.join(HERE, ".data")
 BASELINE_ZIP = os.path.join(WS, "backup-pre-t1.zip")
 BASELINE_DIR = os.path.join(HERE, ".baseline", PLUGIN_NAME)
 
-LOG = []            # [(level, message)]
-LLM_TOOLS = []      # 假 llm_tools.func_list
-COMMANDS = []       # 注册过的指令名
-EVENT_LISTENERS = []  # 注册过的事件监听 [(event_type, fn_name)]
+LOG = []                # [(level, message)]
+LLM_TOOLS = []          # 假 llm_tools.func_list
+COMMANDS = []           # 注册过的顶层 @filter.command 指令名
+COMMAND_GROUPS = {}     # group_name -> FakeCommandGroup
+STAR_HANDLERS = {}      # handler_full_name -> FakeStarHandlerMetadata
+EVENT_LISTENERS = []    # 注册过的事件监听 [(event_type, fn_name, priority)]
+WEB_APIS = []           # 最近通过 Context.register_web_api 注册的路由
 
 
 class FakeTool:
@@ -51,6 +62,146 @@ class FakeTool:
         self.handler = handler
         self.handler_module_path = handler.__module__
         self.active = True
+
+
+class FakeStarHandlerMetadata:
+    """复刻 AstrBot 4.29.4 StarHandlerMetadata 核心字段。"""
+
+    def __init__(self, fn, *, extras_configs=None, priority=0):
+        self.handler = fn
+        self.handler_name = fn.__name__
+        self.handler_module_path = getattr(fn, "__module__", "")
+        self.handler_full_name = f"{self.handler_module_path}_{self.handler_name}"
+        self.desc = (fn.__doc__ or "").strip()
+        self.priority = int(priority or 0)
+        self.extras_configs = dict(extras_configs or {})
+        self.event_filters = []
+        self.command_name = None
+        self.aliases = set()
+        self.group_name = None
+        self.is_group = False
+        self.permission = "member"
+        self.event_type = None
+
+
+def _get_handler_or_create(fn, *, extras_configs=None, priority=None):
+    """严格复刻 AstrBot 4.29.4 star_handler.py 的 early-return 语义。
+
+    若 handler_full_name 已存在，直接返回原对象且**不合并** extras_configs！
+    这样能真实捕获 `@filter.permission_type` 与 `@ba_group.command` 顺序写反的 bug。
+    """
+    full_name = f"{getattr(fn, '__module__', '')}_{fn.__name__}"
+    existing = STAR_HANDLERS.get(full_name)
+    if existing is not None:
+        if priority is not None:
+            existing.priority = int(priority)
+        return existing
+    meta = FakeStarHandlerMetadata(
+        fn,
+        extras_configs=extras_configs,
+        priority=0 if priority is None else priority,
+    )
+    STAR_HANDLERS[full_name] = meta
+    return meta
+
+
+class FakeCommandGroup:
+    """复刻 @filter.command_group 返回的组代理，支持 @group.command(...) 单层注册。"""
+
+    def __init__(self, name, fn, alias=None):
+        self.name = name
+        self.fn = fn
+        self.aliases = set(alias or ())
+        self.sub_commands = []
+        self.sub_groups = []
+        self.desc = (fn.__doc__ or "").strip()
+
+    def __call__(self, *args, **kwargs):
+        return self.fn(*args, **kwargs)
+
+    def command(self, name, alias=None, priority=0, **kwargs):
+        sub_aliases = set(alias or ())
+
+        def deco(fn):
+            meta = _get_handler_or_create(
+                fn,
+                extras_configs={
+                    "sub_command": True,
+                    "group_name": self.name,
+                    "parent_group": self.name,
+                },
+                priority=priority,
+            )
+            meta.command_name = name
+            meta.aliases = set(sub_aliases)
+            meta.group_name = self.name
+            meta.event_filters.append(("command", name, set(sub_aliases)))
+            fn.__command_name__ = name
+            fn.__command_group__ = self.name
+            fn.__command_aliases__ = set(sub_aliases)
+            self.sub_commands.append(meta)
+            return fn
+
+        return deco
+
+    def group(self, name, alias=None, **kwargs):
+        def deco(fn):
+            sub = FakeCommandGroup(name, fn, alias=alias)
+            self.sub_groups.append(sub)
+            return sub
+
+        return deco
+
+
+class FakeAstrBotConfig(dict):
+    """复刻 AstrBot 4.29.4 AstrBotConfig（dict 子类 + 顶层浅 update 的 save_config / save_config_async）。"""
+
+    def __init__(self, initial=None, *, async_save=True):
+        super().__init__(initial or {})
+        self.save_calls = []
+        self.persisted_snapshot = {}
+        self._sync_persisted()
+        if not async_save:
+            # 模拟只提供同步 save_config 的旧版/降级对象
+            self.save_config_async = None
+
+    def _sync_persisted(self):
+        self.persisted_snapshot = {
+            k: (dict(v) if isinstance(v, dict) else v) for k, v in self.items()
+        }
+
+    def save_config(self, replace_config=None):
+        """复刻 AstrBotConfig.save_config：顶层浅 update 后落盘。"""
+        if replace_config is not None:
+            self.update(replace_config)
+        self.save_calls.append(("sync", dict(replace_config) if replace_config is not None else None))
+        self._sync_persisted()
+
+    async def save_config_async(self, replace_config=None):
+        """复刻 AstrBotConfig.save_config_async：顶层浅 update 后异步落盘。"""
+        if replace_config is not None:
+            self.update(replace_config)
+        self.save_calls.append(("async", dict(replace_config) if replace_config is not None else None))
+        self._sync_persisted()
+
+
+class FakeContext:
+    """复刻 AstrBot Context，支持 register_web_api。"""
+
+    def __init__(self, *, support_web_api=True):
+        self.web_apis = []
+        if not support_web_api:
+            self.register_web_api = None
+
+    def register_web_api(self, path, view_handler, methods, desc=""):
+        entry = {
+            "path": str(path),
+            "handler": view_handler,
+            "methods": [str(m).upper() for m in (methods or ["GET"])],
+            "desc": str(desc or ""),
+        }
+        self.web_apis.append(entry)
+        WEB_APIS.append(entry)
 
 
 def _install_stubs():
@@ -67,7 +218,9 @@ def _install_stubs():
             LOG.append((level, str(msg)))
         return f
 
+    root_pkg = _mk("astrbot")
     api = _mk("astrbot.api")
+    root_pkg.api = api
     api.logger = types.SimpleNamespace(
         info=_log("info"), warning=_log("warning"), error=_log("error"), debug=_log("debug"))
 
@@ -79,14 +232,15 @@ def _install_stubs():
 
     api.llm_tool = llm_tool
 
+    web = _mk("astrbot.api.web")
+    web.json_response = lambda data, status=200: data
+    web.request = None
+
     star = _mk("astrbot.api.star")
 
     class Star:
         def __init__(self, context=None):
             self.context = context
-
-    class Context:
-        pass
 
     class StarTools:
         @staticmethod
@@ -100,7 +254,7 @@ def _install_stubs():
         return deco
 
     star.Star = Star
-    star.Context = Context
+    star.Context = FakeContext
     star.StarTools = StarTools
     star.register = register
 
@@ -115,18 +269,56 @@ def _install_stubs():
             GROUP_MESSAGE="GROUP_MESSAGE",
             PRIVATE_MESSAGE="PRIVATE_MESSAGE",
         )
+        PermissionType = types.SimpleNamespace(
+            ADMIN="admin",
+            MEMBER="member",
+        )
 
-        def command(self, name=None, **kwargs):
+        def command(self, name=None, alias=None, priority=0, **kwargs):
             def deco(fn):
+                meta = _get_handler_or_create(fn, extras_configs={}, priority=priority)
+                meta.command_name = name
+                meta.aliases = set(alias or ())
+                meta.event_filters.append(("command", name, set(alias or ())))
                 fn.__command_name__ = name
                 COMMANDS.append(name)
                 return fn
             return deco
 
-        def event_message_type(self, event_type=None, **kwargs):
+        def command_group(self, name, alias=None, **kwargs):
             def deco(fn):
+                meta = _get_handler_or_create(
+                    fn,
+                    extras_configs={"is_command_group": True},
+                    priority=0,
+                )
+                meta.command_name = name
+                meta.aliases = set(alias or ())
+                meta.is_group = True
+                meta.event_filters.append(("command_group", name, set(alias or ())))
+                grp = FakeCommandGroup(name, fn, alias=alias)
+                COMMAND_GROUPS[name] = grp
+                return grp
+            return deco
+
+        def permission_type(self, perm):
+            def deco(fn):
+                # 关键：不传 sub_command，复刻 AstrBot 4.29.4 真实顺序敏感性！
+                meta = _get_handler_or_create(fn, extras_configs={})
+                meta.permission = str(perm)
+                meta.event_filters.append(("permission", str(perm)))
+                fn.__permission_type__ = str(perm)
+                return fn
+            return deco
+
+        def event_message_type(self, event_type=None, priority=0, **kwargs):
+            def deco(fn):
+                meta = _get_handler_or_create(fn, extras_configs={}, priority=priority)
+                meta.event_type = event_type
+                meta.event_filters.append(("event_message_type", event_type))
                 fn.__event_message_type__ = event_type
-                EVENT_LISTENERS.append((event_type, fn.__name__))
+                fn.__handler_priority__ = int(priority or 0)
+                EVENT_LISTENERS.append((event_type, fn.__name__, int(priority or 0)))
                 return fn
             return deco
 
@@ -177,7 +369,11 @@ def _install_stubs():
     event.MessageChain = MessageChain
     event.MessageEventResult = MessageChain
 
-    _mk("astrbot.core")
+    api.web = web
+    api.star = star
+    api.event = event
+    api.message_components = comp_mod
+    root_pkg.core = _mk("astrbot.core")
 
 
 def plugin_import_path():
@@ -264,12 +460,13 @@ def baseline_dir():
     return BASELINE_DIR if os.path.isdir(BASELINE_DIR) else None
 
 
-def new_instance(main_module, data_dir, students_path=None, config=None):
+def new_instance(main_module, data_dir, students_path=None, config=None, context=None):
     """建一个插件实例。students_path 只有旧实现（按文件路径工作）才需要传。"""
+    ctx = context
     if config is not None:
-        plugin = main_module.BAWikiPlugin(None, config=config)
+        plugin = main_module.BAWikiPlugin(ctx, config=config)
     else:
-        plugin = main_module.BAWikiPlugin(None)
+        plugin = main_module.BAWikiPlugin(ctx)
     plugin.data_dir = str(data_dir)
     if students_path is not None:
         plugin.data_path = str(students_path)
@@ -290,11 +487,13 @@ class FakeEvent:
         *,
         is_group=False,
         is_at_or_wake_command=False,
+        is_admin=False,
         raw_message_str=None,
     ):
         self.message_str = message
         self.unified_msg_origin = umo
         self._is_group = bool(is_group)
+        self._is_admin = bool(is_admin)
         self.is_at_or_wake_command = bool(is_at_or_wake_command)
         self.message_obj = types.SimpleNamespace(
             message_str=message if raw_message_str is None else raw_message_str
@@ -309,6 +508,9 @@ class FakeEvent:
 
     def get_group_id(self):
         return "group-test" if self._is_group else ""
+
+    def is_admin(self):
+        return self._is_admin
 
     def stop_event(self):
         self._stopped = True
@@ -351,15 +553,15 @@ class _FakeResult:
         return self
 
 
-async def run_ba_event(plugin, message, umo="umo-test"):
-    ev = FakeEvent(message, umo)
+async def run_ba_event(plugin, message, umo="umo-test", *, is_admin=False):
+    ev = FakeEvent(message, umo, is_admin=is_admin)
     async for _ in plugin.ba_cmd(ev):
         pass
     return ev
 
 
-async def run_ba(plugin, message, umo="umo-test"):
-    ev = await run_ba_event(plugin, message, umo)
+async def run_ba(plugin, message, umo="umo-test", *, is_admin=False):
+    ev = await run_ba_event(plugin, message, umo, is_admin=is_admin)
     return ev.results
 
 
@@ -370,6 +572,7 @@ async def run_fuzzy(
     *,
     is_group=False,
     wake=False,
+    is_admin=False,
     raw_message_str=None,
 ):
     ev = FakeEvent(
@@ -377,11 +580,113 @@ async def run_fuzzy(
         umo,
         is_group=is_group,
         is_at_or_wake_command=wake,
+        is_admin=is_admin,
         raw_message_str=raw_message_str,
     )
     async for _ in plugin.fuzzy_listener(ev):
         pass
     return ev
+
+
+async def dispatch_astrbot_event(
+    plugin,
+    raw_input,
+    umo="umo-test",
+    *,
+    is_group=False,
+    is_admin=False,
+    wake=None,
+    disabled_subcommands=None,
+):
+    """复刻 AstrBot 4.29.4 WakingCheckStage + CommandGroupFilter + Priority 调度链路。
+
+    - 若消息以 `/` 开头，剥离 `/` 写入 event.message_str，保留 raw_input 到 message_obj.message_str，
+      并置 is_at_or_wake_command=True；
+    - CommandGroupFilter("ba")：
+      * 仅发 `/ba`（无参）-> 模拟 AstrBot 自动回指令树并 stop_event；
+      * 命中未禁用的 @ba_group.command 子指令（priority=0）：先验 permission_type（非管理员拒绝并 stop_event），
+        通过则执行子指令；
+      * 被管理员在 WebUI 禁用的子指令跳过不执行；
+    - 未被截断（not event.is_stopped()）时，按优先级（priority=-10）进入 fuzzy_listener。
+    """
+    disabled = {s.lower() for s in (disabled_subcommands or ())}
+    raw = (raw_input or "").strip()
+    has_slash = raw.startswith("/")
+    stripped = raw[1:].strip() if has_slash else raw
+    is_wake = bool(has_slash or (not is_group) if wake is None else wake)
+
+    ev = FakeEvent(
+        stripped,
+        umo,
+        is_group=is_group,
+        is_at_or_wake_command=is_wake,
+        is_admin=is_admin,
+        raw_message_str=raw,
+    )
+
+    # 1) priority=0: CommandGroupFilter("ba") + 单层子指令匹配
+    grp = COMMAND_GROUPS.get("ba")
+    if grp is not None and is_wake:
+        toks = stripped.split()
+        if toks and toks[0].lower() == "ba":
+            if len(toks) == 1:
+                tree = "\n".join(
+                    f"  ba {m.command_name}: {m.desc}"
+                    for m in grp.sub_commands
+                    if m.extras_configs.get("sub_command")
+                )
+                ev.plain_result("参数不足。ba 指令组下有如下指令，请参考：\n" + tree)
+                ev.stop_event()
+                return ev
+            sub_tok = toks[1].lower()
+            matched = None
+            for meta in grp.sub_commands:
+                if not meta.extras_configs.get("sub_command"):
+                    continue
+                if meta.command_name.lower() in disabled:
+                    continue
+                keys = {meta.command_name.lower()} | {a.lower() for a in meta.aliases}
+                if sub_tok in keys:
+                    matched = meta
+                    break
+            if matched is not None:
+                if matched.permission == "admin" and not ev.is_admin():
+                    ev.plain_result("您没有权限执行该指令（仅限管理员）。")
+                    ev.stop_event()
+                    return ev
+                bound_fn = getattr(plugin, matched.handler_name)
+                async for _ in bound_fn(ev):
+                    pass
+                if ev.is_stopped():
+                    return ev
+
+    # 2) priority=-10: 事件监听（fuzzy_listener）
+    if not ev.is_stopped():
+        async for _ in plugin.fuzzy_listener(ev):
+            pass
+    return ev
+
+
+async def call_web_api(context, method, path_suffix, *, body=None, query=None):
+    """按路径后缀（如 'panel/overview' 或 '/astrbot_plugin_ba_wiki/panel/overview'）调用已注册 Web API。"""
+    panel_api = plugin_module("panel_api")
+    m = method.upper()
+    full_path = (
+        path_suffix
+        if path_suffix.startswith("/")
+        else f"/{PLUGIN_NAME}/{path_suffix.lstrip('/')}"
+    )
+    hit = next(
+        (r for r in context.web_apis if r["path"] == full_path and m in r["methods"]),
+        None,
+    )
+    if hit is None:
+        raise KeyError(f"Web API route not registered: {m} {full_path}")
+    with panel_api.request_context(body=body, query=query):
+        res = hit["handler"]()
+        if inspect.isawaitable(res):
+            res = await res
+    return res
 
 
 async def call_tool(tool, message, **kwargs):

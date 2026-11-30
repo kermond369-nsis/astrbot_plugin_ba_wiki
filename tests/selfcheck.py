@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""常驻自检：全量验收点 + 分层回归（0.9.0）。
+"""常驻自检：全量验收点 + 分层回归（0.9.0+）。
 
 不碰线上 AstrBot，联网只发生在数据缓存缺失时（首次拉 SchaleDB 与 kivo 全量，
 之后 24h~7d 内走 tests/.data/ 缓存）。
@@ -7,7 +7,7 @@
     python tests/selfcheck.py
 
 覆盖：
-  1. 插件按 AstrBot 的方式加载；/ba 与 fuzzy_listener 注册；15 个工具注册并绑定到实例
+  1. 插件按 AstrBot 4.29.4 的方式加载；@filter.command_group("ba") 与 priority=-10 fuzzy_listener 注册；15 个工具注册并绑定到实例
   1b. 启动预热（initialize）、卡片预构建并发重跑防竞态与 terminate() 优雅停止
   2. 工具契约与全部 5 项 P0 Bug 回归（支援属性 / font.mirror_prefix / 无专武不关爱用品 /
      query_ba_stats bond_level+口径 / query_ba_player 字母数字好友码+必带 server）
@@ -24,15 +24,22 @@
  12. 免斜杠泛指令（fuzzy.py 正反例 + 防误触 + 翻页门控 + 群聊 @ 唤醒 + stop_event + 防与 /ba 重复）
  13. B/C/D 组百科查询（档案/礼物/材料/碎片/召唤物/生日/Boss/日程/筛选/对比 + 热查询延迟基准）
  14. 高清综合卡片（SQLite cards_index.db 命中、单角色 source_hash 增量重绘、prebuild_all 与 stop_event）
+ 15. 规范化 /ba 指令组（23 公开 + 6 管理员单层子指令、装饰器顺序校验、权限分级、/ba <学生> 兜底与防禁用复活）
+ 16. 运行监视大盘与运维后端 panel_api.py（18 条路由、6 流/10 表/8 内存/6 磁盘遥测、缓存清理、卡片重绘、深合并持久化、别名、arona 严苛脱敏）
+ 17. 侧边栏 i18n、Bridge 加载顺序与前端 pages/settings/（单入口无冲突、HTML 闭合、DOM ID/路由全匹配、0 XSS、0 外链 CDN）
+ 18. 双层轮询与故障转移（层 1 deploy/docker/proxy.py 单源多 Key + 层 2 clients/arona.py 多外部源池 + 双层 2×2=4 Key 真实回环级联 E2E + 面板池状态严苛脱敏）
 """
 
+import ast
 import asyncio
 import base64
 import datetime
 import functools
+from html.parser import HTMLParser
 import inspect
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -97,10 +104,16 @@ tools_mod = H.plugin_module("tools")
 arona_mod = H.plugin_module("clients.arona")
 bili_mod = H.plugin_module("clients.bilibili")
 
+panel_mod = H.plugin_module("panel_api")
+
 # ---------------------------------------------------------------- 1. 加载与绑定
 section("1) 加载 / 注册 / 绑定")
-check("/ba 指令已注册", "ba" in H.COMMANDS)
-check("fuzzy_listener 已注册", any(fn == "fuzzy_listener" for _et, fn in H.EVENT_LISTENERS))
+check("无顶层 @filter.command('ba') 冲突", "ba" not in H.COMMANDS)
+check("@filter.command_group('ba') 指令组已注册", "ba" in H.COMMAND_GROUPS)
+check(
+    "fuzzy_listener 已注册且 priority=-10",
+    any(fn == "fuzzy_listener" and prio == -10 for _et, fn, prio in H.EVENT_LISTENERS),
+)
 check("TOOL_NAMES 与 tools.py 同步", sorted(tools_mod.TOOL_NAMES), sorted(TOOL_NAMES))
 check("工具数量", len(H.LLM_TOOLS), len(TOOL_NAMES))
 check("工具名", sorted(t.name for t in H.LLM_TOOLS), sorted(TOOL_NAMES))
@@ -565,12 +578,32 @@ def _mock_arona_post(path, body, data_dir=None, *, use_cache=True):
     POST_LOG.append((path, dict(body), use_cache))
     if path == "/api/friends/findRank":
         return {"code": 200, "data": {"nickname": "测试老师", "friendCode": body["friend"], "level": 90, "maxFavorRank": 50}}
-    if path in ("/api/friends/find", "/api/friends/refresh"):
+    if path == "/api/friends/find":
+        if body.get("friend") == "P6XQ9V2":
+            raise RuntimeError("code=3025 好友码不存在")
+        if body.get("friend") == "p6xq9v2":
+            return {"code": 200, "data": {
+                "server": 2, "nickname": "B服老师", "friendCode": "p6xq9v2", "level": 90,
+                "clanName": "千禧年", "friendCount": 24, "maxFavorRank": 50,
+                "assistInfoList": [{"uniqueId": 10033, "starGrade": 5, "level": 90, "echelonType": 2}],
+            }}
         return {"code": 200, "data": {
             "nickname": "测试老师", "friendCode": body["friend"], "level": 90,
             "clanName": "夏莱", "friendCount": 38, "maxFavorRank": 50,
             "assistInfoList": [{"uniqueId": 10033, "starGrade": 5, "level": 90, "echelonType": 2}],
         }}
+    if path == "/api/friends/refresh":
+        if body.get("friend") == "p6xq9v2":
+            raise RuntimeError("code=3025 服务器未收录该用户")
+        return {"code": 200, "data": {
+            "nickname": "测试老师", "friendCode": body["friend"], "level": 90,
+            "clanName": "夏莱", "friendCount": 38, "maxFavorRank": 50,
+            "assistInfoList": [{"uniqueId": 10033, "starGrade": 5, "level": 90, "echelonType": 2}],
+        }}
+    if path in ("/api/friends/raid_history", "/api/friends/eliminate_raid_history"):
+        return {"code": 200, "data": [
+            {"seasonId": 76, "rank": 512, "bestRankingPoint": 39500000, "hard": "TM", "tier": 1, "level": 90, "nickname": "B服老师"},
+        ]}
     if path == "/api/friends/assist_query":
         return {"code": 200, "data": {
             "totalData": 12, "totalPages": 2, "page": body.get("page", 1), "size": body.get("size", 10),
@@ -633,9 +666,50 @@ def _mock_arona_post(path, body, data_dir=None, *, use_cache=True):
 arona_mod._post = _mock_arona_post
 arona_mod.clear_cache()
 try:
+    # 7c-1. 好友码区服归一化（对齐 arona.icu SearchFriendDetail / FavorRank 源码）
+    check("normalize_friend_server(2) 归一化为 1（B服与国服合并）", arona_mod.normalize_friend_server(2), 1)
+    check("normalize_friend_server 保留合法区服 3/5/6/7/8/9",
+          [arona_mod.normalize_friend_server(s) for s in (1, 3, 5, 6, 7, 8, 9)], [1, 3, 5, 6, 7, 8, 9])
+    check("normalize_friend_server 非法值回退 1", arona_mod.normalize_friend_server(99), 1)
+    check("normalize_find_rank_server(2->1, 5/6->4, 3->3)",
+          [arona_mod.normalize_find_rank_server(s) for s in (1, 2, 3, 5, 6, 7, 8, 9)], [1, 1, 3, 4, 4, 4, 4, 4])
+
     pr = arona_mod.player_rank("alhu4mb", server=2)
-    check("friends/findRank 必带 server", POST_LOG[-1][0:2], ("/api/friends/findRank", {"server": 2, "friend": "alhu4mb"}))
+    check("friends/findRank 自动归一化 B服 2->1", POST_LOG[-1][0:2], ("/api/friends/findRank", {"server": 1, "friend": "alhu4mb"}))
     check("player_rank 返回 profile", (pr.get("profile") or {}).get("nickname"), "测试老师")
+
+    # p6xq9v2 根因回归：无论用户传 server=1 或 server=2，均走 /api/friends/find server=1 且由 data.server=2 反标 B服
+    pd_b = arona_mod.player_detail("p6xq9v2", server=2)
+    check("player_detail(p6xq9v2, B服) 调 /api/friends/find server=1",
+          POST_LOG[-1][0:2], ("/api/friends/find", {"server": 1, "friend": "p6xq9v2"}))
+    check("player_detail 按响应体 data.server=2 反标 B服",
+          (pd_b.get("server"), pd_b.get("server_id"), pd_b.get("query_server_id")), ("B服", 2, 1))
+    check("player_detail profile 同步标注真实区服 B服", (pd_b.get("profile") or {}).get("server"), "B服")
+
+    pd_cn = arona_mod.player_detail("p6xq9v2", server=1)
+    check("未指定 B服（默认国服）查 p6xq9v2 同样命中并反标 B服",
+          (pd_cn.get("ok"), pd_cn.get("server"), pd_cn.get("server_id")), (True, "B服", 2))
+
+    # 大写码 3025 自动回退小写重试一次
+    pd_up = arona_mod.player_detail("P6XQ9V2", server=1)
+    check("大写好友码 3025 回退小写一次命中",
+          (pd_up.get("ok"), pd_up.get("friend_code"), pd_up.get("server")), (True, "p6xq9v2", "B服"))
+
+    # refresh_friend 未收录新码 3025 自动回退 /api/friends/find 完成收录
+    rf_new = arona_mod.refresh_friend("p6xq9v2", server=2)
+    check("refresh_friend(p6xq9v2, B服) 3025 自动回退 find 收录并反标 B服",
+          (rf_new.get("ok"), rf_new.get("refreshed"), rf_new.get("indexed_via_find"), rf_new.get("server")),
+          (True, True, True, "B服"))
+
+    rh = arona_mod.player_raid_history("p6xq9v2", server=2)
+    check("player_raid_history 自动归一化 B服 2->1",
+          POST_LOG[-1][0:2], ("/api/friends/raid_history", {"server": 1, "friend": "p6xq9v2"}))
+    check("player_raid_history 返回战绩列表", len(rh.get("records") or []), 1)
+
+    eh = arona_mod.player_eliminate_history("p6xq9v2", server=2)
+    check("player_eliminate_history 自动归一化 B服 2->1",
+          POST_LOG[-1][0:2], ("/api/friends/eliminate_raid_history", {"server": 1, "friend": "p6xq9v2"}))
+    check("player_eliminate_history 返回战绩列表", len(eh.get("records") or []), 1)
 
     rf = arona_mod.refresh_friend("alhu4mb", server=1)
     check("friends/refresh 必带 server 且跳过缓存", POST_LOG[-1],
@@ -678,6 +752,131 @@ try:
     bili_mod._CACHE.clear()
 finally:
     arona_mod._post = orig_arona_post
+    arona_mod.clear_cache()
+
+# 7c-2. 4003 额度熔断按接口域隔离验证（friends 与 raid 互不影响，clear_cache 重置全部域）
+import io as _io
+
+check("_quota_domain 划分 friends 域",
+      [arona_mod._quota_domain(p) for p in ("/api/friends/find", "/api/friends/assist_query", "/api/friends/refresh")],
+      ["friends", "friends", "friends"])
+check("_quota_domain 划分 raid 域",
+      [arona_mod._quota_domain(p) for p in ("/api/season/list", "/api/v2/rank/list_top", "/api/eliminate_raid_rank/list_1")],
+      ["raid", "raid", "raid"])
+
+_orig_urlopen = arona_mod.urllib.request.urlopen
+_urlopen_urls = []
+_fail_paths = {"/api/friends/find"}
+_fail_http_paths = set()
+
+
+class _FakeJsonResp:
+    def __init__(self, payload: dict):
+        self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self._raw
+
+
+def _mock_urlopen_domain(req, timeout=25):
+    url = getattr(req, "full_url", str(req))
+    _urlopen_urls.append(url)
+    for fp in _fail_http_paths:
+        if url.endswith(fp):
+            raise arona_mod.urllib.error.HTTPError(
+                url,
+                429,
+                "Too Many Requests",
+                {},
+                _io.BytesIO(json.dumps({"code": 4003, "message": "您的tokens额度已用完"}, ensure_ascii=False).encode("utf-8")),
+            )
+    for fp in _fail_paths:
+        if url.endswith(fp):
+            return _FakeJsonResp({"code": 4003, "message": "您的tokens额度已用完"})
+    return _FakeJsonResp({"code": 200, "data": [{"ok": True, "url": url}]})
+
+
+arona_mod.urllib.request.urlopen = _mock_urlopen_domain
+arona_mod.clear_cache()
+try:
+    # 1) /api/friends/find 触发 4003 -> 仅熔断 friends 域
+    _err1 = ""
+    try:
+        arona_mod._post("/api/friends/find", {"server": 1, "friend": "p6xq9v2"}, use_cache=False)
+    except Exception as _e:  # noqa: BLE001
+        _err1 = str(_e)
+    check("4003 首次响应抛出额度错误", arona_mod.is_quota_error(_err1), True)
+    check("4003 friends 域冷却 > 0s", arona_mod.quota_cooldown_remaining("friends") > 0, True)
+    check("4003 raid 域冷却保持 0s", arona_mod.quota_cooldown_remaining("raid"), 0)
+    check("4003 无参调用向后兼容 > 0s", arona_mod.quota_cooldown_remaining() > 0, True)
+    _cs_cd = arona_mod.cache_stats().get("quota_cooldown_by_domain") or {}
+    check("cache_stats 暴露 quota_cooldown_by_domain（friends>0, raid==0）",
+          _cs_cd.get("friends", 0) > 0 and _cs_cd.get("raid") == 0, True)
+
+    # 2) 同域 /api/friends/find 与 /api/friends/assist_query 在冷却期内快速拦截且不发网络
+    _err2 = ""
+    try:
+        arona_mod._post("/api/friends/find", {"server": 3, "friend": "p6xq9v2"}, use_cache=False)
+    except Exception as _e:  # noqa: BLE001
+        _err2 = str(_e)
+    _err3 = ""
+    try:
+        arona_mod._post("/api/friends/assist_query", {"server": 1, "uniqueId": 10033, "page": 1, "size": 10}, use_cache=False)
+    except Exception as _e:  # noqa: BLE001
+        _err3 = str(_e)
+    check("4003 冷却期内同域 find 直接快速失败且不继续打网络",
+          len(_urlopen_urls) == 1 and arona_mod.is_quota_error(_err2) and "冷却保护" in _err2, True)
+    check("4003 冷却期内同域 assist_query 快速拦截且不打网络",
+          len(_urlopen_urls) == 1 and arona_mod.is_quota_error(_err3) and "冷却保护" in _err3, True)
+
+    # 3) 跨域 /api/season/list 与 /api/v2/rank/list_top 不受影响、照常返回 200
+    _res_season = arona_mod._post("/api/season/list", {"server": 1}, use_cache=False)
+    _res_top = arona_mod._post("/api/v2/rank/list_top", {"server": 1, "season": 76}, use_cache=False)
+    check("friends 熔断期内 /api/season/list 照常返回 200", _res_season.get("code"), 200)
+    check("friends 熔断期内 /api/v2/rank/list_top 照常返回 200", _res_top.get("code"), 200)
+    check("跨域请求真实经过 urlopen（总计 3 次：find + season + list_top）", len(_urlopen_urls), 3)
+
+    # 4) clear_cache 清空所有域冷却
+    arona_mod.clear_cache()
+    check("clear_cache 清空 friends 域冷却", arona_mod.quota_cooldown_remaining("friends"), 0)
+    check("clear_cache 清空 raid 域冷却", arona_mod.quota_cooldown_remaining("raid"), 0)
+    check("clear_cache 清空无参冷却", arona_mod.quota_cooldown_remaining(), 0)
+    check("clear_cache 后 cache_stats 域冷却归零",
+          arona_mod.cache_stats().get("quota_cooldown_by_domain"), {"friends": 0, "raid": 0})
+
+    # 5) 反向隔离 + HTTPError 4003 路径：raid 域熔断不阻塞 friends 域
+    _urlopen_urls.clear()
+    _fail_paths = set()
+    _fail_http_paths = {"/api/season/list"}
+    _err_raid = ""
+    try:
+        arona_mod._post("/api/season/list", {"server": 1}, use_cache=False)
+    except Exception as _e:  # noqa: BLE001
+        _err_raid = str(_e)
+    check("HTTPError 4003 仅熔断 raid 域",
+          arona_mod.is_quota_error(_err_raid)
+          and arona_mod.quota_cooldown_remaining("raid") > 0
+          and arona_mod.quota_cooldown_remaining("friends") == 0,
+          True)
+    _err_raid2 = ""
+    try:
+        arona_mod._post("/api/v2/rank/list_top", {"server": 1, "season": 76}, use_cache=False)
+    except Exception as _e:  # noqa: BLE001
+        _err_raid2 = str(_e)
+    check("raid 域冷却期快速拦截 /api/v2/rank/list_top",
+          len(_urlopen_urls) == 1 and "冷却保护" in _err_raid2, True)
+    _res_fr = arona_mod._post("/api/friends/find", {"server": 1, "friend": "alhu4mb"}, use_cache=False)
+    check("raid 熔断期内 /api/friends/find 照常返回 200", _res_fr.get("code"), 200)
+    arona_mod.clear_cache()
+    check("反向测试后 clear_cache 全域归零", arona_mod.quota_cooldown_remaining(), 0)
+finally:
+    arona_mod.urllib.request.urlopen = _orig_urlopen
     arona_mod.clear_cache()
 
 # 7d. /ba 端到端分支（上游方法打桩）
@@ -865,8 +1064,10 @@ try:
     check("大决战借人标记", "(借)" in out[0] and "后排：" in out[0])
     check("大决战来源行", "数据来源：什亭之匣 https://arona.icu" in out[0])
 
+    CALLS.clear()
     out = run_ba("查玩家 alhu4mb B服")
-    check("查玩家调用 B服", ("player_detail", "alhu4mb", 2) in CALLS and ("player_rank", "alhu4mb", 2) in CALLS)
+    check("查玩家仅调 player_detail（不再浪费额度盲发 findRank）",
+          ("player_detail", "alhu4mb", 2) in CALLS and not any(c[0] == "player_rank" for c in CALLS))
     check("查玩家输出档案与助战", "玩家「玩家丙」" in out[0] and "若藻" in out[0])
 
     out = run_ba("刷新好友码 alhu4mb 官服")
@@ -901,8 +1102,34 @@ try:
     ta_res = json.loads(asyncio.run(H.call_tool(ta_tool, "x", server="国服")))
     check("总力战工具 ok 且带 rendered", ta_res.get("ok") is True and "格武拉" in ta_res.get("rendered", ""))
 
+    CALLS.clear()
+    pl_find = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2", server="国服", refresh=False)))
+    check("玩家工具默认走 player_detail 不再调 player_rank",
+          pl_find.get("ok") is True and ("player_detail", "p6xq9v2", 1) in CALLS
+          and not any(c[0] == "player_rank" for c in CALLS))
+    check("玩家工具 docstring 明确禁止盲目轮询全服",
+          "严禁" in (main.BAWikiPlugin.query_ba_player.__doc__ or "")
+          and "合并" in (main.BAWikiPlugin.query_ba_player.__doc__ or ""))
+
     pl_res = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="alhu4mb", server="B服", refresh=True)))
     check("玩家工具 refresh=True 成功", pl_res.get("ok") is True and pl_res.get("refreshed") is True)
+
+    # 玩家工具失败时必须带 stop_retry=True，4003 额外带 quota_exhausted=True
+    def _boom_3025(code, server=1, data_dir=None):
+        raise RuntimeError("code=3025 好友码不存在")
+
+    def _boom_4003(code, server=1, data_dir=None):
+        raise RuntimeError("code=4003 您的tokens额度已用完（请求过于频繁或额度用尽，请稍后再试）")
+
+    arona_mod.player_detail = _boom_3025
+    pl_3025 = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="badcode1", server="国服")))
+    check("玩家工具 3025 失败带 stop_retry=True 且提示勿轮询",
+          pl_3025.get("ok") is False and pl_3025.get("stop_retry") is True and "勿轮询" in (pl_3025.get("hint") or ""))
+    arona_mod.player_detail = _boom_4003
+    pl_4003 = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2", server="国服")))
+    check("玩家工具 4003 失败带 stop_retry=True 与 quota_exhausted=True",
+          pl_4003.get("ok") is False and pl_4003.get("stop_retry") is True and pl_4003.get("quota_exhausted") is True)
+    arona_mod.player_detail = fake_player_detail
 
     stats_tool = next(t for t in bound if t.name == "query_ba_stats")
     st_res = json.loads(asyncio.run(H.call_tool(stats_tool, "x", student="若藻", bond_level=20, mode="both")))
@@ -1122,6 +1349,14 @@ try:
         ("B服大决战档线", "大决战 B服", False, True),
         ("查玩家 alhu4mb B服", "查玩家 alhu4mb B服", False, True),
         ("刷新好友码 alhu4mb", "刷新好友码 alhu4mb", False, True),
+        ("p6xq9v2 查练度", "查玩家 p6xq9v2", False, True),
+        ("查一下 p6xq9v2 练度", "查玩家 p6xq9v2", False, True),
+        ("B服 p6xq9v2 练度", "查玩家 p6xq9v2 B服", False, True),
+        ("查好友码p6xq9v2", "查玩家 p6xq9v2", False, True),
+        ("刷新 p6xq9v2", "刷新好友码 p6xq9v2", False, True),
+        ("CH0252面板", "面板 CH0252", False, True),
+        ("CH0252档案", "档案 CH0252", False, True),
+        ("CH0252助战", "借 CH0252", False, True),
         ("若藻礼物", "礼物 若藻", False, True),
         ("若藻材料", "材料 若藻", False, True),
         ("星野碎片", "碎片 星野", False, True),
@@ -1150,6 +1385,8 @@ try:
         ("未花和若藻哪个强", False, True),                         # 多角色对比放行给 LLM
         ("我的日程安排", False, True),                            # 无上下文日程防误触
         ("若藻", False, False),                                 # allow_bare=False 不触发
+        ("p6xq9v2", False, True),                               # 裸好友码不误触
+        ("看看 abc123", False, True),                            # 无玩家意图词不误触
         ("这是一段超过四十个字的日常聊天消息，里面随便提一下若藻面板但是绝对不能误触发泛指令", False, True),
     ]
     for phrase, has_pg, allow_b in FUZZY_NEG:
@@ -1385,8 +1622,10 @@ try:
         check("/ba 卡片 输出图片", len(ev_cmd_card.images) == 1 and os.path.isfile(ev_cmd_card.images[0]))
         ev_bare_card = asyncio.run(H.run_fuzzy(card_inst, "若藻", is_group=False, wake=False))
         check("私聊裸角色名默认直出综合卡片", len(ev_bare_card.images) == 1 and ev_bare_card.is_stopped())
-        ev_status_card = asyncio.run(H.run_ba_event(card_inst, "ba 卡片 状态"))
-        check("/ba 卡片 状态 正常输出", bool(ev_status_card.results) and "综合卡片预生成状态" in ev_status_card.results[0])
+        ev_status_card_denied = asyncio.run(H.run_ba_event(card_inst, "ba 卡片 状态", is_admin=False))
+        check("/ba 卡片 状态 非管理员被拦截", bool(ev_status_card_denied.results) and "仅限管理员" in ev_status_card_denied.results[0])
+        ev_status_card = asyncio.run(H.run_ba_event(card_inst, "ba 卡片 状态", is_admin=True))
+        check("/ba 卡片 状态 管理员正常输出", bool(ev_status_card.results) and "综合卡片预生成状态" in ev_status_card.results[0])
 
         sc_tool = next(t for t in card_bound if t.name == "query_ba_student_card")
         ev_sc_tool = H.FakeEvent("给我看若藻一图流")
@@ -1399,6 +1638,194 @@ try:
         rc.local_image = orig_rc_local
         dir_mod.invalidate(card_dir)
         shutil.rmtree(card_dir, ignore_errors=True)
+
+    # ---------------------------------------------------------------- 15. 规范化 /ba 指令组与权限分级
+    section("15) 规范化 /ba 指令组（单层 29 子指令 / 装饰器顺序 / 权限分级 / 兜底与防禁用复活）")
+    ba_grp = H.COMMAND_GROUPS.get("ba")
+    check("command_group('ba') 存在", ba_grp is not None)
+    check("ba 指令组有中文描述", bool(ba_grp and ba_grp.desc))
+    check("ba 指令组严格单层（无二级嵌套子组）", len(ba_grp.sub_groups), 0)
+
+    expected_pub = [name for name, _al in main.PUBLIC_SUBCOMMANDS]
+    expected_adm = [name for name, _al in main.ADMIN_SUBCOMMANDS]
+    expected_all = expected_pub + expected_adm
+    check("公开子指令数量 = 23", len(expected_pub), 23)
+    check("管理员子指令数量 = 6", len(expected_adm), 6)
+    check("管理员子指令含卡片重绘与清缓存",
+          "卡片重绘" in expected_adm and "清缓存" in expected_adm)
+    check("注册子指令总数 = 29", len(ba_grp.sub_commands), 29)
+    check("注册子指令名与声明清单一致", [m.command_name for m in ba_grp.sub_commands], expected_all)
+
+    # 校验全部子指令：module 对齐、非空中文描述、sub_command=True 不丢失、无重名/别名冲突、无角色名冲突
+    check("全部子指令 handler_module_path 对齐主模块",
+          all(m.handler_module_path == main.__name__ for m in ba_grp.sub_commands))
+    check("全部子指令均有非空中文 docstring 描述",
+          all(bool(m.desc) and any("\u4e00" <= ch <= "\u9fff" for ch in m.desc) for m in ba_grp.sub_commands))
+    check("全部子指令保留 extras_configs['sub_command']=True（含 6 条管理员指令）",
+          all(m.extras_configs.get("sub_command") is True for m in ba_grp.sub_commands))
+
+    adm_registered = [m.command_name for m in ba_grp.sub_commands if m.permission == "admin"]
+    pub_registered = [m.command_name for m in ba_grp.sub_commands if m.permission != "admin"]
+    check("管理员权限严格仅授予 6 条维护指令", adm_registered, expected_adm)
+    check("23 条查询指令为所有人可用权限", pub_registered, expected_pub)
+
+    # 验证 _harness 确实复刻了 AstrBot 4.29.4 装饰器顺序敏感性（写反会丢失 sub_command）
+    import astrbot.api.event as _ab_ev
+    _tmp_grp = _ab_ev.filter.command_group("_selftest_order_grp")(lambda self: None)
+
+    @_tmp_grp.command("_bad_order_cmd")
+    @_ab_ev.filter.permission_type(_ab_ev.filter.PermissionType.ADMIN)
+    async def _bad_order_fn(self, event):
+        """反向装饰器自证"""
+
+    _bad_meta = _tmp_grp.sub_commands[0]
+    check("桩忠实复刻：permission_type 写在内层时确实丢失 sub_command",
+          _bad_meta.extras_configs.get("sub_command") is True, False)
+    H.COMMAND_GROUPS.pop("_selftest_order_grp", None)
+    H.STAR_HANDLERS.pop(_bad_meta.handler_full_name, None)
+
+    # AST 核验 main.py 中管理员装饰器顺序与无冲突 @filter.command
+    _main_ast = ast.parse(open(os.path.join(H.PLUGIN_SRC, "main.py"), encoding="utf-8").read())
+    _cls_ast = next(n for n in _main_ast.body if isinstance(n, ast.ClassDef) and n.name == "BAWikiPlugin")
+    _bad_ast_orders = []
+    for _node in _cls_ast.body:
+        if isinstance(_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _dnames = [
+                f"{getattr(d.func.value, 'id', '')}.{d.func.attr}"
+                for d in _node.decorator_list
+                if isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute)
+            ]
+            if "filter.permission_type" in _dnames and "ba_group.command" in _dnames:
+                if _dnames.index("filter.permission_type") > _dnames.index("ba_group.command"):
+                    _bad_ast_orders.append(_node.name)
+    check("main.py AST 核验：所有管理员指令 permission_type 均在 ba_group.command 外层", _bad_ast_orders, [])
+
+    # 别名无重复 + 不与任何 SchaleDB 角色名冲突
+    _seen_toks = {}
+    _dup_toks = []
+    for _m in ba_grp.sub_commands:
+        for _t in (_m.command_name, *_m.aliases):
+            _tl = _t.lower()
+            if _tl in _seen_toks:
+                _dup_toks.append((_tl, _seen_toks[_tl], _m.command_name))
+            _seen_toks[_tl] = _m.command_name
+    check("27 条子指令及别名全局零重复", _dup_toks, [])
+    check("REGISTERED_SUBCOMMAND_TOKENS 覆盖全部已注册词条",
+          set(_seen_toks.keys()), set(main.REGISTERED_SUBCOMMAND_TOKENS))
+    _name_collisions = [
+        (sid, lang, nm_v)
+        for sid, lmap in nm.items()
+        for lang, nm_v in (lmap or {}).items()
+        if nm_v and nm_v.strip().lower() in _seen_toks
+    ]
+    check("子指令及别名与 SchaleDB 角色名零冲突", _name_collisions, [])
+
+    # WebUI 改名兜底：_extract_subcommand_args 剥离自定义组名/子指令名
+    check("WebUI 改名兼容 _extract_subcommand_args",
+          main._extract_subcommand_args("blue prop 若藻 Lv90", "面板"), "面板 若藻 Lv90")
+    check("保留局外面板触发词",
+          main._extract_subcommand_args("ba 局外面板 若藻", "面板", aliases={"局外面板"}, preserve_aliases={"局外面板"}),
+          "局外面板 若藻")
+    check("保留清缓存触发词",
+          main._extract_subcommand_args("ba 清缓存", "刷新数据", aliases={"清缓存"}, preserve_aliases={"清缓存"}),
+          "清缓存")
+
+    # AstrBot 4.29.4 完整链路调度仿真（priority=0 子指令 -> priority=-10 fuzzy_listener）
+    ev_tree = asyncio.run(H.dispatch_astrbot_event(inst, "/ba"))
+    check("仅发 /ba 返回指令组树并截断",
+          bool(ev_tree.results) and "ba 指令组下有如下指令" in ev_tree.results[0] and ev_tree.is_stopped())
+
+    ev_sub_sk = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 技能 若藻 ns"))
+    check("规范子指令 /ba 技能 若藻 ns 命中且不重复",
+          len(ev_sub_sk.results) == 1 and "普通技能(NS)" in ev_sub_sk.results[0] and ev_sub_sk.is_stopped())
+
+    ev_sub_st = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 局外面板 若藻"))
+    check("别名子指令 /ba 局外面板 若藻 只出局外面板",
+          len(ev_sub_st.results) == 1 and "【局外面板" in ev_sub_st.results[0] and "【局内面板" not in ev_sub_st.results[0])
+
+    ev_sub_bt = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 局内面板 若藻"))
+    check("别名子指令 /ba 局内面板 若藻 只出局内面板",
+          len(ev_sub_bt.results) == 1 and "【局内面板" in ev_sub_bt.results[0] and "【局外面板" not in ev_sub_bt.results[0])
+
+    ev_sub_help = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 帮助"))
+    check("规范子指令 /ba 帮助 含公开与管理员分级说明",
+          len(ev_sub_help.results) == 1 and "【查询指令（所有人可用）】" in ev_sub_help.results[0]
+          and "【维护指令（仅管理员可用）】" in ev_sub_help.results[0])
+
+    # /ba <角色> [槽位] 低优先级兜底：开启与关闭 fuzzy 时均正常且零重复
+    ev_fb_on = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 若藻 ns"))
+    check("/ba 若藻 ns 兜底命中（fuzzy 开启）且零重复",
+          len(ev_fb_on.results) == 1 and "普通技能(NS)" in ev_fb_on.results[0] and ev_fb_on.is_stopped())
+
+    ev_fb_en = asyncio.run(H.dispatch_astrbot_event(inst, "/ba Swimsuit Hoshino ex"))
+    check("/ba Swimsuit Hoshino ex 兜底命中带空格英文名",
+          len(ev_fb_en.results) == 1 and "星野（泳装）" in ev_fb_en.results[0] and "EX技能" in ev_fb_en.results[0])
+
+    inst.config = {"fuzzy": {"enable": False}}
+    ev_fb_off = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 若藻 ns"))
+    check("关闭 fuzzy 后 /ba 若藻 ns 兜底依然可用",
+          len(ev_fb_off.results) == 1 and "普通技能(NS)" in ev_fb_off.results[0] and ev_fb_off.is_stopped())
+    inst.config = {}
+
+    # 管理员权限分级 + 防绕过 + 防 WebUI 禁用复活
+    for adm_cmd in (
+        "/ba 字体", "/ba 卡片状态", "/ba 卡片预生成 停止",
+        "/ba 卡片重绘 若藻", "/ba 刷新数据 缓存", "/ba 清缓存", "/ba 清缓存 素材",
+        "/ba 卡片 若藻 重绘",
+    ):
+        ev_deny = asyncio.run(H.dispatch_astrbot_event(inst, adm_cmd, is_admin=False))
+        check(f"非管理员执行 {adm_cmd} 被拦截",
+              bool(ev_deny.results) and ("权限" in ev_deny.results[0] or "管理员" in ev_deny.results[0]) and ev_deny.is_stopped())
+
+    # 管理员直跑维护指令（清缓存各分类 / 停止无运行预构建任务 / 卡片重绘）
+    ev_adm_cache = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 清缓存", is_admin=True))
+    check("管理员执行 /ba 清缓存 成功",
+          len(ev_adm_cache.results) == 1 and "已清理内存缓存" in ev_adm_cache.results[0] and "仅执行缓存清理" in ev_adm_cache.results[0])
+
+    ev_adm_cache_q = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 清缓存 查询", is_admin=True))
+    check("管理员执行 /ba 清缓存 查询 成功",
+          len(ev_adm_cache_q.results) == 1 and "Arona / B站查询缓存" in ev_adm_cache_q.results[0])
+
+    ev_adm_cache_bad = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 清缓存 未知参数", is_admin=True))
+    check("管理员执行 /ba 清缓存 非法参数给用法",
+          len(ev_adm_cache_bad.results) == 1 and "用法：/ba 清缓存" in ev_adm_cache_bad.results[0])
+
+    ev_adm_stop = asyncio.run(H.dispatch_astrbot_event(inst, "/ba 卡片预生成 停止", is_admin=True))
+    check("管理员执行 /ba 卡片预生成 停止 成功",
+          len(ev_adm_stop.results) == 1 and "卡片预构建任务" in ev_adm_stop.results[0])
+
+    _cs_rendered = ren_mod.card_store_status({
+        "total_students": 283, "ready": 283, "stale": 0, "missing": 0, "with_review": 278,
+        "total_size_mb": 120.5, "assets_size_mb": 45.2, "db_size_mb": 0.4,
+        "schema_version": "2", "latest_rendered_ts": time.time(), "avg_render_ms": 380, "running": False,
+    })
+    check("render.card_store_status 含排版版本/素材体积/渲染统计",
+          "排版 v2" in _cs_rendered and "图标素材 45.2 MB" in _cs_rendered and "平均耗时 380 ms" in _cs_rendered)
+
+    # WebUI 禁用子指令后，低优先级兜底绝不复活被禁用的子指令（包括公开和管理员指令）
+    ev_dis_pub = asyncio.run(
+        H.dispatch_astrbot_event(inst, "/ba 面板 若藻", is_admin=False, disabled_subcommands={"面板"})
+    )
+    check("WebUI 禁用 /ba 面板 后兜底不复活", (ev_dis_pub.results, ev_dis_pub.is_stopped()), ([], False))
+
+    ev_dis_adm = asyncio.run(
+        H.dispatch_astrbot_event(inst, "/ba 刷新数据 缓存", is_admin=True, disabled_subcommands={"刷新数据"})
+    )
+    check("WebUI 禁用 /ba 刷新数据 后兜底不复活", (ev_dis_adm.results, ev_dis_adm.is_stopped()), ([], False))
+
+    # 免斜杠泛指令路径也绝不绕过管理员权限守卫
+    ev_fuz_adm = asyncio.run(H.run_fuzzy(inst, "卡片状态", is_group=False, wake=False, is_admin=False))
+    check("免斜杠『卡片状态』拦截非管理员",
+          bool(ev_fuz_adm.results) and "仅限管理员" in ev_fuz_adm.results[0])
+    ev_fuz_font = asyncio.run(H.run_fuzzy(inst, "ba 字体", is_group=False, wake=False, is_admin=False))
+    check("免斜杠『ba 字体』拦截非管理员",
+          bool(ev_fuz_font.results) and "仅限管理员" in ev_fuz_font.results[0])
+    ev_fuz_rb = asyncio.run(H.run_fuzzy(inst, "ba 卡片重绘 若藻", is_group=False, wake=False, is_admin=False))
+    check("免斜杠『ba 卡片重绘』拦截非管理员",
+          bool(ev_fuz_rb.results) and "仅限管理员" in ev_fuz_rb.results[0])
+    ev_fuz_cc = asyncio.run(H.run_fuzzy(inst, "ba 清缓存", is_group=False, wake=False, is_admin=False))
+    check("免斜杠『ba 清缓存』拦截非管理员",
+          bool(ev_fuz_cc.results) and "仅限管理员" in ev_fuz_cc.results[0])
 finally:
     inst._kick_review_sync = _orig_inst_review_kick
     arona_mod.assist_players = orig_assist
@@ -1408,6 +1835,1137 @@ finally:
     arona_mod.player_rank = orig_player_rank
     arona_mod.refresh_friend = orig_refresh_friend
     bili_mod.search = orig_bili_search
+
+# ---------------------------------------------------------------- 16. 独立设置面板与监视运维后端 panel_api.py
+section("16) 运行监视大盘与运维后端 panel_api.py（18 路由 / 6流10表 / 缓存清理 / 严苛脱敏）")
+panel_dir = os.path.join(H.DATA_ROOT, "panel-test")
+panel_font_dir = os.path.join(H.DATA_ROOT, "panel-font-test")
+shutil.rmtree(panel_dir, ignore_errors=True)
+shutil.rmtree(panel_font_dir, ignore_errors=True)
+os.makedirs(panel_dir)
+os.makedirs(panel_font_dir)
+
+# 复制全部 10 张 SchaleDB 表 + kivo 缓存用于离线全功能监视大盘验证
+for _fn in (schale.STUDENTS_FILE, schale.NAMES_FILE, schale.META_FILE,
+            schale.EQUIP_FILE, schale.ITEMS_FILE, schale.FURNITURE_FILE,
+            schale.STAGES_FILE, schale.RAIDS_FILE, schale.SUMMONS_FILE,
+            schale.LOCALIZATION_FILE, schale.CONFIG_FILE, kivo.CACHE_FILE):
+    _sp = os.path.join(DATA_DIR, _fn)
+    if os.path.exists(_sp):
+        shutil.copy2(_sp, os.path.join(panel_dir, _fn))
+
+# 写入模拟测评卡索引（含 8.0 / 8.1 双版本分布）与本地缓存图，供监视与清理校验
+_panel_rev_idx = rc.index_path(panel_dir)
+json.dump({
+    "updated": int(time.time()) - 3600,
+    "source": "test",
+    "attribution": "test-rev",
+    "articles": [{"id": 1, "title": "角色评分8.1版"}],
+    "entries": {
+        "10033": {"name": "若藻", "raw_name": "若藻", "image": "https://cdnimg-v2.gamekee.com/fake/1.png", "article": 1, "version": 8.1},
+        "10045": {"name": "星野（泳装）", "raw_name": "星野(泳装)", "image": "https://cdnimg-v2.gamekee.com/fake/2.png", "article": 1, "version": 8.0},
+    },
+}, open(_panel_rev_idx, "w", encoding="utf-8"), ensure_ascii=False)
+os.makedirs(rc.image_dir(panel_dir), exist_ok=True)
+with open(os.path.join(rc.image_dir(panel_dir), "sample_rev.png"), "wb") as _rf:
+    _rf.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 2048)
+
+# 16.1 AstrBotConfig 保留与 18 条路由注册 + 旧版无 register_web_api 降级
+fake_cfg = H.FakeAstrBotConfig({
+    "fuzzy": {"enable": True, "group_require_wake": True, "bare_student": True},
+    "assist": {"default_max_friends": 45, "ask_type_if_missing": True},
+    "card": {"include_review_card": True, "prebuild": False},
+    "review": {"enable": True},
+    "font": {"auto_download": False, "mirror_prefix": ""},
+}, async_save=True)
+ctx_ok = H.FakeContext(support_web_api=True)
+p_inst = H.new_instance(main, panel_dir, config=fake_cfg, context=ctx_ok)
+p_inst.font_dir = panel_font_dir
+p_inst._kick_review_sync = lambda: None
+
+check("main.py 保留原 AstrBotConfig 对象（未转普通 dict）", p_inst.config is fake_cfg and p_inst._plugin_config is fake_cfg)
+check("独立监控运维面板注册 18 条 Web API（7 GET + 11 POST）", len(ctx_ok.web_apis), 18)
+_reg_paths = [r["path"] for r in ctx_ok.web_apis]
+check("18 条路由路径全部唯一", len(set(_reg_paths)), 18)
+check("18 条路由全部以 /astrbot_plugin_ba_wiki/ 开头",
+      all(p.startswith(f"/{H.PLUGIN_NAME}/") for p in _reg_paths))
+check("新增 panel/monitor 与 panel/cache/clear 路由已注册",
+      f"/{H.PLUGIN_NAME}/panel/monitor" in _reg_paths and f"/{H.PLUGIN_NAME}/panel/cache/clear" in _reg_paths)
+check("向下兼容保留 /font/status 与 /font/download",
+      f"/{H.PLUGIN_NAME}/font/status" in _reg_paths and f"/{H.PLUGIN_NAME}/font/download" in _reg_paths)
+
+ctx_legacy = H.FakeContext(support_web_api=False)
+p_legacy = H.new_instance(main, panel_dir, config={}, context=ctx_legacy)
+check("不支持 register_web_api 时优雅降级返回 0", panel_mod.register_panel_apis(p_legacy), 0)
+
+# 16.2 GET overview / settings & Schema 一致性
+def _no_top_data(resp):
+    return isinstance(resp, dict) and "data" not in resp
+
+ov_res = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/overview"))
+check("GET panel/overview ok 且无顶层 data 键", ov_res.get("ok") is True and _no_top_data(ov_res))
+check("overview 含学生数与 persisted_supported=True",
+      ov_res["summary"]["students"] > 200 and ov_res.get("persisted_supported") is True)
+
+st_get = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/settings"))
+check("GET panel/settings ok 且无顶层 data 键", st_get.get("ok") is True and _no_top_data(st_get))
+_conf_schema = json.loads(open(os.path.join(H.PLUGIN_SRC, "_conf_schema.json"), encoding="utf-8").read())
+_schema_map = {
+    f"{g}.{f}": (fi["type"], fi["default"])
+    for g, gi in _conf_schema.items()
+    for f, fi in (gi.get("items") or {}).items()
+}
+_panel_map = {
+    f"{g['key']}.{f['key']}": (f["type"], f["default"])
+    for g in st_get["groups"]
+    for f in g["fields"]
+}
+check("_conf_schema.json 与 panel_api SETTINGS_GROUPS 100% 对齐", _panel_map, _schema_map)
+
+# 16.3 POST settings/save：async 按组深合并 + font.mirror_prefix 热生效 + 白名单校验
+orig_fp = font_mod._DEFAULT_MIRROR_PREFIX
+try:
+    sv_res = asyncio.run(H.call_web_api(
+        ctx_ok, "POST", "panel/settings/save",
+        body={"values": {
+            "fuzzy": {"bare_student": False},
+            "assist": {"default_max_friends": 38},
+            "font": {"mirror_prefix": "https://mirror.example.org/"},
+        }},
+    ))
+    check("POST panel/settings/save ok 且无顶层 data 键", sv_res.get("ok") is True and _no_top_data(sv_res))
+    check("settings/save 调用了 save_config_async 且 persisted=True",
+          sv_res.get("persisted") is True and len(fake_cfg.save_calls) == 1 and fake_cfg.save_calls[0][0] == "async")
+    check("按组深合并：fuzzy.bare_student=False 且兄弟键 fuzzy.enable/group_require_wake 不丢失",
+          (fake_cfg["fuzzy"]["bare_student"], fake_cfg["fuzzy"]["enable"], fake_cfg["fuzzy"]["group_require_wake"]),
+          (False, True, True))
+    check("按组深合并：assist.default_max_friends=38 且兄弟键 ask_type_if_missing 保留",
+          (fake_cfg["assist"]["default_max_friends"], fake_cfg["assist"]["ask_type_if_missing"]),
+          (38, True))
+    check("font.mirror_prefix 去除末尾斜杠并热更新 font_src",
+          fake_cfg["font"]["mirror_prefix"] == "https://mirror.example.org"
+          and font_mod._DEFAULT_MIRROR_PREFIX == "https://mirror.example.org")
+
+    # 同步 save_config 回退路径测试
+    sync_cfg = H.FakeAstrBotConfig({"fuzzy": {"enable": True, "group_require_wake": True, "bare_student": True}}, async_save=False)
+    ctx_sync = H.FakeContext(support_web_api=True)
+    p_sync = H.new_instance(main, panel_dir, config=sync_cfg, context=ctx_sync)
+    p_sync.font_dir = panel_font_dir
+    sv_sync = asyncio.run(H.call_web_api(ctx_sync, "POST", "panel/settings/save", body={"fuzzy.enable": False}))
+    check("无 save_config_async 时回退调用同步 save_config",
+          sv_sync.get("ok") is True and sv_sync.get("persisted") is True
+          and sync_cfg.save_calls[-1][0] == "sync" and sync_cfg["fuzzy"]["enable"] is False
+          and sync_cfg["fuzzy"]["group_require_wake"] is True)
+
+    # 非法参数白名单拒绝（必须返回 status="error"）
+    for bad_label, bad_body in (
+        ("空载荷", {}),
+        ("未知分组", {"evil_group": {"x": 1}}),
+        ("未知字段", {"fuzzy": {"evil_key": True}}),
+        ("布尔传整型", {"fuzzy": {"enable": 1}}),
+        ("整型传布尔", {"assist": {"default_max_friends": True}}),
+        ("好友数越界", {"assist": {"default_max_friends": 99}}),
+        ("非法协议前缀", {"font": {"mirror_prefix": "ftp://bad.example"}}),
+        ("含空白控制符前缀", {"font": {"mirror_prefix": "https://a.com/ bad"}}),
+    ):
+        err_r = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/settings/save", body=bad_body))
+        check(f"配置白名单拦截 {bad_label}", err_r.get("ok") is False and err_r.get("status") == "error")
+finally:
+    font_mod.configure(DATA_DIR, mirror_prefix=orig_fp)
+
+# 16.4 别名表管理（实时解析校验、_说明 保留、新增/编辑/删除并立即 directory.invalidate 生效）
+al_init = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/aliases"))
+check("GET panel/aliases ok 且无顶层 data 键", al_init.get("ok") is True and _no_top_data(al_init))
+
+pv_ok = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/aliases/preview", body={"target": "若藻"}))
+check("POST panel/aliases/preview 命中学生", pv_ok.get("ok") is True and pv_ok.get("valid") is True and pv_ok.get("resolved_id") == "10033")
+
+pv_bad = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/aliases/preview", body={"target": "若澡"}))
+check("POST panel/aliases/preview 错字给候选", pv_bad.get("ok") is True and pv_bad.get("valid") is False and bool(pv_bad.get("suggest")))
+
+al_add = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/aliases/save", body={"alias": "面板测试狐狸", "target": "若藻"}))
+check("POST panel/aliases/save 新增成功", al_add.get("ok") is True and _no_top_data(al_add) and al_add["item"]["valid"] is True)
+check("新增别名免重载立即被 directory.resolve 解析命中",
+      dir_mod.resolve(panel_dir, "面板测试狐狸").get("matches", [{}])[0].get("id"), "10033")
+_raw_al_file = json.loads(open(os.path.join(panel_dir, dir_mod.ALIAS_FILE), encoding="utf-8").read())
+check("aliases.json 保留 _说明 注释键", "_说明" in _raw_al_file and _raw_al_file.get("面板测试狐狸") == "若藻")
+
+al_edit = asyncio.run(H.call_web_api(
+    ctx_ok, "POST", "panel/aliases/save",
+    body={"alias": "面板测试水叔", "target": "水星野", "old_alias": "面板测试狐狸"},
+))
+check("编辑别名重命名并更新目标立即生效",
+      al_edit.get("ok") is True and dir_mod.resolve(panel_dir, "面板测试水叔").get("matches", [{}])[0].get("id") == "10045"
+      and not dir_mod.resolve(panel_dir, "面板测试狐狸").get("ok"))
+
+al_bad_key = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/aliases/save", body={"alias": "_evil", "target": "若藻"}))
+check("禁止以 _ 开头别名覆盖注释键", al_bad_key.get("ok") is False and al_bad_key.get("status") == "error")
+
+al_del = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/aliases/delete", body={"alias": "面板测试水叔"}))
+check("POST panel/aliases/delete 删除成功且立即失效",
+      al_del.get("ok") is True and _no_top_data(al_del) and not dir_mod.resolve(panel_dir, "面板测试水叔").get("ok"))
+check("删除后 aliases.json 仍保留 _说明",
+      "_说明" in json.loads(open(os.path.join(panel_dir, dir_mod.ALIAS_FILE), encoding="utf-8").read()))
+
+# 16.5 卡片库状态 / 启停 / 单卡重绘测试
+_orig_card_prefetch2 = card_mod._AssetStore.prefetch
+_orig_pb_all2 = card_mod.prebuild_all
+card_mod._AssetStore.prefetch = lambda self, reqs: None
+try:
+    cs_res = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/cards/status"))
+    check("GET panel/cards/status ok 且无顶层 data 键", cs_res.get("ok") is True and _no_top_data(cs_res) and cs_res["total_students"] > 200)
+
+    ct_ok = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cards/test", body={"keyword": "若藻", "force": True}))
+    check("POST panel/cards/test 命中若藻并回显编码/排版版本/渲染时间/耗时",
+          ct_ok.get("ok") is True and _no_top_data(ct_ok) and bool(ct_ok.get("card_code"))
+          and ct_ok.get("id") == "10033"
+          and ct_ok.get("schema_version") == str(card_mod.CARD_SCHEMA_VERSION)
+          and ct_ok.get("schema_version_label") == f"v{card_mod.CARD_SCHEMA_VERSION}"
+          and bool(ct_ok.get("rendered_at")) and float(ct_ok.get("rendered_ts") or 0) > 0)
+    check("cards/test 不泄露服务器绝对目录路径",
+          panel_dir not in json.dumps(ct_ok, ensure_ascii=False))
+
+    cs_after_one = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/cards/status"))
+    check("cards/status 暴露排版版本/最新与最早渲染时间/平均耗时/明细",
+          cs_after_one.get("schema_version_label") == f"v{card_mod.CARD_SCHEMA_VERSION}"
+          and bool(cs_after_one.get("latest_rendered_at"))
+          and bool(cs_after_one.get("earliest_rendered_at"))
+          and cs_after_one.get("avg_render_ms", 0) > 0
+          and len(cs_after_one.get("recent_items") or []) >= 1
+          and isinstance(cs_after_one.get("missing_items"), list)
+          and isinstance(cs_after_one.get("stale_items"), list)
+          and isinstance(cs_after_one.get("run_state"), dict))
+
+    # 再次单卡强刷，验证 rendered_ts 更新
+    time.sleep(0.05)
+    ct_ok2 = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cards/test", body={"keyword": "若藻", "force": True}))
+    check("再次单卡强制重绘刷新 rendered_ts 时间戳",
+          ct_ok2.get("ok") is True and float(ct_ok2.get("rendered_ts") or 0) >= float(ct_ok.get("rendered_ts") or 0))
+
+    ct_miss = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cards/test", body={"keyword": "若澡"}))
+    check("POST panel/cards/test 错字返回候选", ct_miss.get("ok") is False and bool(ct_miss.get("suggest")))
+
+    # 测试 prebuild 启动与 stop 停止
+    _pb_gate = threading.Event()
+    def _mock_pb_wait(dd, **kw):
+        se = kw.get("stop_event")
+        _pb_gate.set()
+        for _ in range(30):
+            if se is not None and se.is_set():
+                return {"ok": True, "total": 1, "built": 0, "skipped": 0, "failed": 0, "stopped": True, "elapsed_s": 0.0}
+            time.sleep(0.03)
+        return {"ok": True, "total": 1, "built": 0, "skipped": 0, "failed": 0, "stopped": False, "elapsed_s": 0.9}
+
+    card_mod.prebuild_all = _mock_pb_wait
+
+    async def _test_panel_card_start_stop():
+        r_start = await H.call_web_api(ctx_ok, "POST", "panel/cards/prebuild", body={"force": False})
+        await asyncio.to_thread(_pb_gate.wait, 2.0)
+        r_dup = await H.call_web_api(ctx_ok, "POST", "panel/cards/prebuild", body={"force": False})
+        r_stop = await H.call_web_api(ctx_ok, "POST", "panel/cards/stop", body={})
+        if p_inst._card_task is not None:
+            try:
+                await p_inst._card_task
+            except BaseException:
+                pass
+        return r_start, r_dup, r_stop
+
+    r_pb_start, r_pb_dup, r_pb_stop = asyncio.run(_test_panel_card_start_stop())
+    check("POST panel/cards/prebuild 启动成功", r_pb_start.get("ok") is True and r_pb_start.get("started") is True)
+    check("运行中重复点击增量预生成提示 already_running", r_pb_dup.get("ok") is True and r_pb_dup.get("already_running") is True)
+    check("POST panel/cards/stop 中止运行中任务", r_pb_stop.get("ok") is True and r_pb_stop.get("was_running") is True)
+finally:
+    card_mod._AssetStore.prefetch = _orig_card_prefetch2
+    card_mod.prebuild_all = _orig_pb_all2
+
+# 16.6 数据源状态 / 同步 + arona.icu 严苛脱敏测试（中转模式 + 直连 Token + 异常栈清洗）
+_FAKE_PROXY_HOST = "10.99.88.77"
+_FAKE_PROXY_URL = f"https://{_FAKE_PROXY_HOST}:8443"
+_FAKE_PROXY_KEY = "SUPER_SECRET_PROXY_KEY_XYZ987"
+_FAKE_TOKEN_USER = "987654321"
+_FAKE_TOKEN_PASS = "SECRET_ARONA_TOKEN_ABC999"
+_FAKE_TOKEN = f"{_FAKE_TOKEN_USER}:{_FAKE_TOKEN_PASS}"
+_SECRETS_ALL = (
+    _FAKE_PROXY_HOST, _FAKE_PROXY_URL, _FAKE_PROXY_KEY,
+    _FAKE_TOKEN, _FAKE_TOKEN_USER, _FAKE_TOKEN_PASS,
+)
+
+_proxy_p = os.path.join(panel_dir, arona_mod.PROXY_FILE)
+_tok_p = os.path.join(panel_dir, "arona_token.txt")
+json.dump({"url": _FAKE_PROXY_URL, "key": _FAKE_PROXY_KEY}, open(_proxy_p, "w", encoding="utf-8"))
+open(_tok_p, "w", encoding="utf-8").write(_FAKE_TOKEN)
+
+_orig_raid_seasons = arona_mod.raid_seasons
+_orig_schale_refresh = schale.refresh
+_orig_font_ensure = font_mod.ensure
+try:
+    src_st = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/sources/status"))
+    src_dump = json.dumps(src_st, ensure_ascii=False)
+    check("GET panel/sources/status ok 且无顶层 data 键", src_st.get("ok") is True and _no_top_data(src_st))
+    check("arona 中转模式识别准确", src_st["arona"]["mode"] == "proxy" and src_st["arona"]["proxy_key_configured"] is True)
+    check("sources/status 零明文密钥/主机泄露", all(sec not in src_dump for sec in _SECRETS_ALL))
+
+    # 1) 中转模式连通成功
+    arona_mod.raid_seasons = lambda srv, dd=None: [
+        {"season": 76, "boss": "格武拉", "startTime": "2026-01-01 04:00", "endTime": "2026-01-08 04:00"}
+    ]
+    ac_ok = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/sources/arona/check", body={"server": 1}))
+    ac_ok_dump = json.dumps(ac_ok, ensure_ascii=False)
+    check("POST panel/sources/arona/check 连通成功且无顶层 data 键",
+          ac_ok.get("ok") is True and ac_ok.get("reachable") is True and _no_top_data(ac_ok))
+    check("arona/check 成功响应零密钥/主机泄露", all(sec not in ac_ok_dump for sec in _SECRETS_ALL))
+
+    # 2) 中转模式异常含 URL/IP/X-Proxy-Key/ba-token 必须全部脱敏！
+    def _boom_arona(srv, dd=None):
+        raise RuntimeError(
+            f"connect failed to {_FAKE_PROXY_URL}/api/season/list "
+            f"host={_FAKE_PROXY_HOST} X-Proxy-Key: {_FAKE_PROXY_KEY} "
+            f"Authorization: ba-token {_FAKE_TOKEN}"
+        )
+
+    arona_mod.raid_seasons = _boom_arona
+    ac_err = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/sources/arona/check", body={"server": 1}))
+    ac_err_dump = json.dumps(ac_err, ensure_ascii=False)
+    check("arona/check 失败响应 reachable=False", ac_err.get("ok") is False and ac_err.get("reachable") is False)
+    check("arona/check 报错严苛脱敏（URL/IP/ProxyKey/Token 零残留）",
+          all(sec not in ac_err_dump for sec in _SECRETS_ALL))
+
+    # 3) 删除 proxy 文件 -> 切换直连 Token 模式再检一次脱敏
+    os.remove(_proxy_p)
+    src_direct = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/sources/status"))
+    src_direct_dump = json.dumps(src_direct, ensure_ascii=False)
+    check("arona 直连模式识别准确", src_direct["arona"]["mode"] == "direct" and src_direct["arona"]["configured"] is True)
+    check("直连模式 sources/status 零明文 Token 泄露", all(sec not in src_direct_dump for sec in _SECRETS_ALL))
+
+    # 4) 数据源同步接口（schaledb / all 离线模拟 + 非法 source 拒绝）
+    schale.refresh = lambda dd: False
+    _orig_kivo_recs_sync = kivo.records
+    _orig_rc_cards_sync = rc.cards
+    kivo.records = lambda dd, refresh=True, force=False: []
+    rc.cards = lambda dd, refresh=True, force=False, log=None: {"entries": {"10033": {"version": 8.1}}}
+    try:
+        sy_sc = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/sources/sync", body={"source": "schaledb", "force": False}))
+        check("POST panel/sources/sync(schaledb) 成功", sy_sc.get("ok") is True and sy_sc.get("source") == "schaledb" and _no_top_data(sy_sc))
+
+        async def _sync_all_and_wait():
+            r_all = await H.call_web_api(ctx_ok, "POST", "panel/sources/sync", body={"source": "all", "force": False})
+            if p_inst._kivo_task is not None:
+                await p_inst._kivo_task
+            return r_all
+
+        sy_all = asyncio.run(_sync_all_and_wait())
+        check("POST panel/sources/sync(all) 成功汇总三源且无顶层 data 键",
+              sy_all.get("ok") is True and sy_all.get("source") == "all" and _no_top_data(sy_all)
+              and isinstance(sy_all.get("schaledb"), dict)
+              and isinstance(sy_all.get("kivo"), dict)
+              and isinstance(sy_all.get("review"), dict))
+    finally:
+        kivo.records = _orig_kivo_recs_sync
+        rc.cards = _orig_rc_cards_sync
+    sy_bad = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/sources/sync", body={"source": "unknown_src"}))
+    check("POST panel/sources/sync 非法源报错", sy_bad.get("ok") is False and sy_bad.get("status") == "error")
+
+    # 16.6b 监视大盘 GET panel/monitor 全景遥测（6 流 / 10 表 / 下次更新倒计时 / 8 内存 / 6 磁盘 / 脱敏）
+    # 恢复 proxy 文件以确保代理+Token 双凭据同时在磁盘上受脱敏与白名单保护验证
+    json.dump({"url": _FAKE_PROXY_URL, "key": _FAKE_PROXY_KEY}, open(_proxy_p, "w", encoding="utf-8"))
+    # 预填内存与磁盘素材缓存
+    arona_mod._cache_set(arona_mod._cache, "mon_test_k", {"code": 200}, 300, 256)
+    arona_mod._cache_set(arona_mod._assist_cache, "mon_assist_k", {"ok": True}, 300, 256)
+    bili_mod._CACHE["mon_bili_k"] = (time.time(), [{"title": "x"}])
+    p_inst._state_set("umo-mon-1", {"sid": 10033, "page": 1, "total_pages": 2})
+    p_inst._pending_assist_set("umo-mon-2", {"sid": 10033, "name": "若藻", "server": 1, "filters": {}})
+    os.makedirs(card_mod.assets_dir(panel_dir), exist_ok=True)
+    with open(os.path.join(card_mod.assets_dir(panel_dir), "dummy_icon.png"), "wb") as _af:
+        _af.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4096)
+
+    mon = asyncio.run(H.call_web_api(ctx_ok, "GET", "panel/monitor"))
+    mon_dump = json.dumps(mon, ensure_ascii=False)
+    check("GET panel/monitor ok 且无顶层 data 键", mon.get("ok") is True and _no_top_data(mon))
+    check("panel/monitor 严苛脱敏（零 URL/IP/ProxyKey/Token 泄露）",
+          all(sec not in mon_dump for sec in _SECRETS_ALL))
+    check("panel/monitor 覆盖 6 条数据流",
+          [r["key"] for r in mon.get("stream_rows") or []],
+          ["schaledb", "kivo", "review", "arona", "bilibili", "font"])
+    check("panel/monitor 覆盖 SchaleDB 10 张表且全就绪",
+          len(mon.get("schaledb_tables") or []) == 10
+          and mon["kpis"]["schale_tables_total"] == 10
+          and mon["kpis"]["schale_tables_ready"] == 10)
+    check("schaledb.cache_stats()['keys'] 跨平台正确提取文件名（无 Windows 盘符截断）",
+          all(k.endswith(".json") for k in schale.cache_stats()["keys"]) and len(schale.cache_stats()["keys"]) > 0)
+    check("panel/monitor 暴露 gamekee 角评版本分布 8.1/8.0 与本地图数",
+          mon["streams"]["review"]["version_dist"] == {"8.1": 1, "8.0": 1}
+          and mon["streams"]["review"]["cached_image_count"] == 1)
+    check("panel/monitor 暴露 bilibili 与 font 体积/缺字统计",
+          mon["streams"]["bilibili"]["cache_entries"] >= 1
+          and "total_size_mb" in mon["streams"]["font"]
+          and "missing_count" in mon["streams"]["font"])
+    check("panel/monitor 暴露全局下次自动更新倒计时与 4 项周期明细",
+          len(mon.get("schedules") or []) == 4
+          and bool((mon.get("next_auto_update") or {}).get("next_at"))
+          and bool((mon.get("next_auto_update") or {}).get("schedule_note")))
+    check("panel/monitor 暴露卡片排版版本与最新渲染时间",
+          mon["kpis"]["cards_schema_version_label"] == f"v{card_mod.CARD_SCHEMA_VERSION}"
+          and bool(mon["kpis"]["cards_latest_rendered_at"]))
+    check("panel/monitor 覆盖 8 项内存缓存与 6 项白名单磁盘缓存",
+          [r["key"] for r in mon.get("memory_caches") or []]
+          == ["schaledb", "directory", "kivo", "arona_api", "arona_assist", "bilibili", "card_mem", "sessions"]
+          and [r["key"] for r in mon.get("disk_caches") or []]
+          == ["cards_prebuilt", "card_assets", "review_cards", "cards_index_db", "data_json", "fonts"])
+
+    # 16.6c 管理员缓存清理 POST panel/cache/clear（计数真实归零 + 零删凭据/别名/成品图/索引）
+    _prebuilt_before = [f for f in os.listdir(card_mod.prebuilt_dir(panel_dir)) if f.endswith(".png")]
+
+    cc_q = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "query"}))
+    check("POST panel/cache/clear(query) 清空 arona+bilibili 且保留活跃会话",
+          cc_q.get("ok") is True and _no_top_data(cc_q)
+          and cc_q["cleared_entries"] >= 3
+          and arona_mod.cache_stats()["total_entries"] == 0
+          and bili_mod.cache_stats()["entries"] == 0
+          and p_inst.session_cache_stats()["total"] == 2)
+
+    cc_s = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "sessions"}))
+    check("POST panel/cache/clear(sessions) 清空翻页与追问会话",
+          cc_s.get("ok") is True and cc_s["cleared_entries"] == 2 and p_inst.session_cache_stats()["total"] == 0)
+
+    cc_m = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "memory"}))
+    check("POST panel/cache/clear(memory) 内存总条目真实归零",
+          cc_m.get("ok") is True and _no_top_data(cc_m)
+          and cc_m["before"]["memory_total"] > 0 and cc_m["after"]["memory_total"] == 0)
+
+    cc_a = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "card_assets"}))
+    check("POST panel/cache/clear(card_assets) 清空图标素材目录",
+          cc_a.get("ok") is True and cc_a["deleted_files"] == 1 and cc_a["freed_bytes"] > 0
+          and card_mod._scan_dir_files(card_mod.assets_dir(panel_dir))[0] == 0)
+
+    cc_r = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "review_images"}))
+    check("POST panel/cache/clear(review_images) 清空测评卡本地图但保留索引",
+          cc_r.get("ok") is True and cc_r["deleted_files"] == 1 and cc_r["freed_bytes"] > 0
+          and os.path.isfile(_panel_rev_idx))
+
+    cc_bad = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "evil_dir"}))
+    check("POST panel/cache/clear 拦截非法 target", cc_bad.get("ok") is False and cc_bad.get("status") == "error")
+
+    check("缓存清理绝不触碰凭据/别名表/成品图/SQLite 索引",
+          os.path.isfile(_proxy_p) and os.path.isfile(_tok_p)
+          and os.path.isfile(os.path.join(panel_dir, dir_mod.ALIAS_FILE))
+          and os.path.isfile(card_mod.db_path(panel_dir))
+          and [f for f in os.listdir(card_mod.prebuilt_dir(panel_dir)) if f.endswith(".png")] == _prebuilt_before)
+    check("运维环形日志记录全部维护动作",
+          isinstance(cc_r.get("logs"), list) and any(x.get("action") == "cache_clear" for x in cc_r["logs"]))
+
+    # 16.7 字体管理旧路由向下兼容 + mirror_prefix 透传 + 体积/缺字字段
+    ft_st = asyncio.run(H.call_web_api(ctx_ok, "GET", "font/status"))
+    check("GET font/status 向下兼容且含 total_size_mb/missing_count 且无顶层 data 键",
+          isinstance(ft_st, dict) and "files" in ft_st and "total_size_mb" in ft_st
+          and "missing_count" in ft_st and _no_top_data(ft_st))
+    _dl_seen = []
+    def _fake_font_ensure(fdir, force=False, log=None, *, mirror_prefix=None):
+        _dl_seen.append((str(fdir), bool(force), mirror_prefix))
+        return {"ok": True, "files": {}, "actions": ["mock ok"], "errors": [], "elapsed": 0.1, "summary": "ok"}
+
+    font_mod.ensure = _fake_font_ensure
+    ft_dl = asyncio.run(H.call_web_api(ctx_ok, "POST", "font/download", body={"force": True}))
+    check("POST font/download 向下兼容且透传配置 mirror_prefix",
+          ft_dl.get("ok") is True and _no_top_data(ft_dl)
+          and _dl_seen == [(panel_font_dir, True, "https://mirror.example.org")])
+finally:
+    arona_mod.raid_seasons = _orig_raid_seasons
+    schale.refresh = _orig_schale_refresh
+    font_mod.ensure = _orig_font_ensure
+    shutil.rmtree(panel_dir, ignore_errors=True)
+    shutil.rmtree(panel_font_dir, ignore_errors=True)
+
+# ---------------------------------------------------------------- 17. 侧边栏 i18n、Bridge 顺序与前端静态安全审计
+section("17) 侧边栏 i18n / Bridge 加载顺序 / pages/settings/ 静态与 XSS 审计")
+check("不存在 views/ 目录（避免屏蔽 pages/）", os.path.exists(os.path.join(H.PLUGIN_SRC, "views")), False)
+check("已移除旧 pages/font/（单入口无割裂）", os.path.exists(os.path.join(H.PLUGIN_SRC, "pages", "font")), False)
+
+# 17.1 侧边栏与组件页 i18n 规范校验（规避 AstrBot 4.29.4 serialize_plugin_page 硬编码 pages.<name> 坑）
+for _loc, _want_title in (("zh-CN", "蔚蓝档案数值查询"), ("en-US", "Blue Archive Wiki")):
+    _i18n_p = os.path.join(H.PLUGIN_SRC, ".astrbot-plugin", "i18n", f"{_loc}.json")
+    check(f".astrbot-plugin/i18n/{_loc}.json 存在", os.path.isfile(_i18n_p))
+    if os.path.isfile(_i18n_p):
+        _i18n_d = json.loads(open(_i18n_p, encoding="utf-8").read())
+        check(f"i18n/{_loc} 含 metadata.display_name", _i18n_d.get("metadata", {}).get("display_name"), _want_title)
+        check(f"i18n/{_loc} 同时声明 views.settings 与 pages.settings 标题",
+              (_i18n_d.get("views", {}).get("settings", {}).get("title"),
+               _i18n_d.get("pages", {}).get("settings", {}).get("title")),
+              (_want_title, _want_title))
+
+_settings_dir = os.path.join(H.PLUGIN_SRC, "pages", "settings")
+for _fname in ("index.html", "style.css", "app.js"):
+    check(f"pages/settings/{_fname} 存在", os.path.isfile(os.path.join(_settings_dir, _fname)))
+
+_html_txt = open(os.path.join(_settings_dir, "index.html"), encoding="utf-8").read()
+_css_txt = open(os.path.join(_settings_dir, "style.css"), encoding="utf-8").read()
+_js_txt = open(os.path.join(_settings_dir, "app.js"), encoding="utf-8").read()
+
+# 17.2 Bridge 加载顺序致命竞态回归校验（根治 const bridge = null 首屏崩坏 Bug）
+_bridge_pos = _html_txt.find("/api/plugin/page/bridge-sdk.js")
+_appjs_pos = _html_txt.find("./app.js")
+check("index.html 显式声明 bridge-sdk.js 且位于 ./app.js 之前",
+      _bridge_pos >= 0 and _appjs_pos > _bridge_pos)
+check("index.html 中 ./app.js 使用 defer 或 type='module'",
+      bool(re.search(r'<script\b[^>]*\b(?:defer|type="module")[^>]*src="\./app\.js"', _html_txt)))
+check("index.html 默认首屏激活运行监视 Tab（tab-monitor）",
+      'data-tab="monitor"' in _html_txt and 'id="tab-monitor"' in _html_txt
+      and 'class="tab-panel active" id="tab-monitor"' in _html_txt)
+check("app.js 不在顶层冻结 const bridge（使用动态 getBridge()）",
+      not re.search(r"\bconst\s+bridge\s*=", _js_txt) and "function getBridge()" in _js_txt
+      and "DOMContentLoaded" in _js_txt)
+
+_VOID_TAGS = {"meta", "link", "input", "br", "hr", "img", "area", "base", "col", "embed", "param", "source", "track", "wbr"}
+
+
+class _StrictHTMLAudit(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.ids = set()
+        self.dup_ids = []
+        self.inline_events = []
+        self.errors = []
+
+    def handle_starttag(self, tag, attrs):
+        ad = dict(attrs)
+        if "id" in ad:
+            if ad["id"] in self.ids:
+                self.dup_ids.append(ad["id"])
+            self.ids.add(ad["id"])
+        for k in ad:
+            if k.lower().startswith("on"):
+                self.inline_events.append((tag, k))
+        if tag not in _VOID_TAGS:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in _VOID_TAGS:
+            return
+        if not self.stack or self.stack[-1] != tag:
+            self.errors.append(f"mismatch </{tag}>")
+        else:
+            self.stack.pop()
+
+    def handle_startendtag(self, tag, attrs):
+        ad = dict(attrs)
+        if "id" in ad:
+            if ad["id"] in self.ids:
+                self.dup_ids.append(ad["id"])
+            self.ids.add(ad["id"])
+        for k in ad:
+            if k.lower().startswith("on"):
+                self.inline_events.append((tag, k))
+
+
+_ha = _StrictHTMLAudit()
+_ha.feed(_html_txt)
+check("index.html 标签严格闭合无语法错误", (_ha.stack, _ha.errors), ([], []))
+check("index.html 无重复 DOM ID", _ha.dup_ids, [])
+check("index.html 无内联 on* 事件属性", _ha.inline_events, [])
+
+_js_dom_ids = set(re.findall(r'\$\("([^"]+)"\)', _js_txt))
+check("app.js 引用的全部 DOM ID 在 index.html 中存在", sorted(_js_dom_ids - _ha.ids), [])
+
+_XSS_SINKS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function")
+check("app.js 零危险 XSS 拼接/执行 sink", [s for s in _XSS_SINKS if s in _js_txt], [])
+check("pages/settings/* 零外链 CDN URL", re.findall(r"https?://[^\s'\"<>]+", _html_txt + _css_txt + _js_txt), [])
+
+_js_get_eps = sorted(set(re.findall(r'apiGet\("([^"]+)"\)', _js_txt)))
+_js_post_eps = sorted(set(re.findall(r'apiPost\("([^"]+)"', _js_txt)))
+_py_get_eps = sorted(r["path"][len(f"/{H.PLUGIN_NAME}/"):] for r in ctx_ok.web_apis if "GET" in r["methods"])
+_py_post_eps = sorted(r["path"][len(f"/{H.PLUGIN_NAME}/"):] for r in ctx_ok.web_apis if "POST" in r["methods"])
+check("前端 apiGet 端点与后端 GET 路由 100% 一一匹配", _js_get_eps, _py_get_eps)
+check("前端 apiPost 端点与后端 POST 路由 100% 一一匹配", _js_post_eps, _py_post_eps)
+check("前端端点不带插件名前缀或开头斜杠",
+      all(not ep.startswith("/") and H.PLUGIN_NAME not in ep for ep in (*_js_get_eps, *_js_post_eps)))
+
+_meta_txt = open(os.path.join(H.PLUGIN_SRC, "metadata.yaml"), encoding="utf-8").read()
+check("metadata.yaml 声明 astrbot_version", "astrbot_version:" in _meta_txt)
+check("_conf_schema.json 已清理废弃字段 font.open_page", "open_page" not in json.dumps(_conf_schema))
+
+# ---------------------------------------------------------------- 18. 双层轮询与按域故障转移回归
+section("18) 双层轮询与按域故障转移（层1 proxy.py 多Key + 层2 arona.py 多源池 + 2×2=4Key 联合 E2E）")
+import importlib.util as _ilu
+import urllib.error as _urllib_error
+import urllib.request as _urllib_request
+from http.server import BaseHTTPRequestHandler as _BaseHTTPHandler, ThreadingHTTPServer as _ThreadingHTTPServer
+
+_proxy_py_path = os.path.join(H.PLUGIN_SRC, "deploy", "docker", "proxy.py")
+check("deploy/docker/proxy.py 存在", os.path.isfile(_proxy_py_path))
+_proxy_spec = _ilu.spec_from_file_location("_selftest_arona_relay_proxy", _proxy_py_path)
+_proxy_mod = _ilu.module_from_spec(_proxy_spec)
+_proxy_spec.loader.exec_module(_proxy_mod)
+
+check("proxy.py 版本跟随主版本 0.9.1", _proxy_mod.VERSION, "0.9.1")
+check("proxy.py domain_of 正确划分 friends 与 raid",
+      [_proxy_mod.domain_of(p) for p in ("/api/friends/find", "/api/friends/assist_query?x=1", "/api/season/list", "/api/v2/rank/list_top")],
+      ["friends", "friends", "raid", "raid"])
+
+_e2e_dir = os.path.join(H.DATA_ROOT, "dual-layer-e2e")
+shutil.rmtree(_e2e_dir, ignore_errors=True)
+os.makedirs(_e2e_dir)
+
+
+def _bump_write(path: str, content: str, step: int = 1) -> None:
+    """写入文件并显式推进 mtime_ns，避免同毫秒内重写触发相同 stat 签名。"""
+    with open(path, "w", encoding="utf-8") as _f:
+        _f.write(content)
+    st = os.stat(path)
+    ns = st.st_mtime_ns + step * 2_000_000_000
+    os.utime(path, ns=(ns, ns))
+
+
+class _MockAronaUpstream(_ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self):
+        self.req_lock = threading.Lock()
+        self.calls: list[tuple[str, str]] = []
+        # (token, domain) -> (http_status, payload_dict)
+        self.rules: dict[tuple[str, str], tuple[int, dict]] = {}
+        # (path) -> (http_status, payload_dict)
+        self.path_rules: dict[str, tuple[int, dict]] = {}
+        super().__init__(("127.0.0.1", 0), _MockAronaUpstreamHandler)
+
+
+class _MockAronaUpstreamHandler(_BaseHTTPHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        _body = self.rfile.read(length) if length else b""
+        auth = (self.headers.get("Authorization") or "").strip()
+        tok = auth[len("ba-token "):].strip() if auth.startswith("ba-token ") else ""
+        path = self.path.split("?", 1)[0]
+        dom = "friends" if path.startswith("/api/friends/") else "raid"
+
+        srv = self.server
+        with srv.req_lock:
+            srv.calls.append((tok, path))
+            rule = srv.path_rules.get(path) or srv.rules.get((tok, dom)) or srv.rules.get((tok, "*"))
+
+        if rule is not None:
+            status, payload = rule
+        else:
+            status, payload = 200, {"code": 200, "data": {"ok": True, "path": path, "domain": dom, "via": "mock-upstream"}}
+
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def _start_bg_server(srv) -> tuple[threading.Thread, str]:
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    host, port = srv.server_address
+    return t, f"http://{host}:{port}"
+
+
+def _stop_bg_server(srv, th: threading.Thread) -> None:
+    try:
+        srv.shutdown()
+    except Exception:
+        pass
+    try:
+        srv.server_close()
+    except Exception:
+        pass
+    th.join(timeout=2.0)
+
+
+_local_opener = _urllib_request.build_opener(_urllib_request.ProxyHandler({}))
+
+
+def _local_http(method: str, url: str, body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = dict(headers or {})
+    if data is not None and "Content-Type" not in hdrs:
+        hdrs["Content-Type"] = "application/json"
+    req = _urllib_request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with _local_opener.open(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8", "ignore"))
+    except _urllib_error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8", "ignore"))
+
+
+_orig_min_interval = arona_mod.MIN_INTERVAL
+_orig_urlopen_18 = arona_mod.urllib.request.urlopen
+_orig_no_proxy = os.environ.get("NO_PROXY")
+_orig_no_proxy_lo = os.environ.get("no_proxy")
+_bg_servers: list[tuple[object, threading.Thread]] = []
+
+try:
+    os.environ["NO_PROXY"] = "127.0.0.1,localhost"
+    os.environ["no_proxy"] = "127.0.0.1,localhost"
+    arona_mod.MIN_INTERVAL = 0.0
+    arona_mod.clear_cache()
+
+    # ---------- 18.1 层 1：deploy/docker/proxy.py 单源多 Key 回归 ----------
+    _up1 = _MockAronaUpstream()
+    _up1_t, _up1_url = _start_bg_server(_up1)
+    _bg_servers.append((_up1, _up1_t))
+
+    _L1_K0 = "100001001:L1_SECRET_TOKEN_ALPHA"
+    _L1_K1 = "100001002:L1_SECRET_TOKEN_BETA"
+    _L1_K2 = "100001003:L1_SECRET_TOKEN_GAMMA"
+    _L1_PKEY = "L1_SHARED_PROXY_KEY_998877"
+    _L1_SECRETS = (
+        _L1_K0, _L1_K1, _L1_K2, _L1_PKEY,
+        "100001001", "100001002", "100001003",
+        "L1_SECRET_TOKEN_ALPHA", "L1_SECRET_TOKEN_BETA", "L1_SECRET_TOKEN_GAMMA",
+    )
+
+    _l1_tok_file = os.path.join(_e2e_dir, "l1_tokens.txt")
+    _l1_logs: list[str] = []
+    _l1_clock = [1000.0]
+
+    # (a) 单行旧格式向后兼容
+    _bump_write(_l1_tok_file, _L1_K0 + "\n", step=1)
+    _l1_pool = _proxy_mod.TokenPool(
+        _l1_tok_file,
+        strategy="round_robin",
+        cooldown_4003=600.0,
+        cooldown_ban=3600.0,
+        clock=lambda: _l1_clock[0],
+        log_fn=_l1_logs.append,
+    )
+    _l1_srv = _proxy_mod.Server(
+        ("127.0.0.1", 0),
+        _proxy_mod.Handler,
+        pool=_l1_pool,
+        shared_key=_L1_PKEY,
+        upstream=_up1_url,
+        opener=_local_opener,
+    )
+    _l1_t, _l1_url = _start_bg_server(_l1_srv)
+    _bg_servers.append((_l1_srv, _l1_t))
+
+    _st, _hz1 = _local_http("GET", _l1_url + "/healthz")
+    check("层1 单行兼容：/healthz ok=True 且保留旧字段+新增池字段",
+          _st == 200 and _hz1.get("ok") is True and _hz1.get("version") == "0.9.1"
+          and _hz1.get("token_loaded") is True and _hz1.get("shared_key_set") is True
+          and _hz1.get("token_count") == 1 and _hz1.get("healthy_friends") == 1 and _hz1.get("healthy_raid") == 1)
+
+    _st, _r1 = _local_http("POST", _l1_url + "/api/season/list", {"server": 1}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 单行兼容：POST /api/season/list 200 且使用 K0",
+          _st == 200 and _r1.get("code") == 200 and _up1.calls[-1] == (_L1_K0, "/api/season/list"))
+
+    # (b) mtime 热加载升级为双 key（含空行、注释、空白与重复行去重）
+    _bump_write(
+        _l1_tok_file,
+        f"\n# 注释行应忽略\n  {_L1_K0}  \n\n{_L1_K1}\n{_L1_K0}\n# 尾部注释\n",
+        step=2,
+    )
+    _st, _hz2 = _local_http("GET", _l1_url + "/healthz")
+    check("层1 mtime 热加载：去重+去注释后 token_count=2",
+          _st == 200 and _hz2.get("token_count") == 2 and len(_hz2.get("slots") or []) == 2)
+
+    # 双 key 轮询（friends 域）
+    _up1.calls.clear()
+    _local_http("POST", _l1_url + "/api/friends/find", {"server": 1, "friend": "a"}, {"X-Proxy-Key": _L1_PKEY})
+    _local_http("POST", _l1_url + "/api/friends/find", {"server": 1, "friend": "b"}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 双 Key round_robin 均匀轮询 K0 -> K1",
+          [c[0] for c in _up1.calls], [_L1_K0, _L1_K1])
+
+    # (c) K0 friends 4003 自动切 K1，且 K0 仍可服务 raid
+    _up1.calls.clear()
+    _up1.rules[(_L1_K0, "friends")] = (200, {"code": 4003, "message": "quota exhausted"})
+    _st_f, _rf = _local_http("POST", _l1_url + "/api/friends/find", {"server": 1, "friend": "c"}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 K0 friends 4003 单请求自动切 K1 返回 200",
+          _st_f == 200 and _rf.get("code") == 200 and [c[0] for c in _up1.calls] == [_L1_K0, _L1_K1])
+    _st_hz, _hz_cd = _local_http("GET", _l1_url + "/healthz")
+    check("层1 仅 friends 冷却：healthy_friends=1, healthy_raid=2",
+          (_hz_cd.get("healthy_friends"), _hz_cd.get("healthy_raid")) == (1, 2)
+          and _hz_cd["slots"][0]["friends_cooldown_s"] > 0 and _hz_cd["slots"][0]["raid_cooldown_s"] == 0)
+
+    # raid 域仍可走 K0（按域完全隔离）
+    _up1.calls.clear()
+    _local_http("POST", _l1_url + "/api/season/list", {"server": 1}, {"X-Proxy-Key": _L1_PKEY})
+    _local_http("POST", _l1_url + "/api/season/list", {"server": 1}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 K0 friends 冷却期间仍正常服务 raid",
+          set(c[0] for c in _up1.calls), {_L1_K0, _L1_K1})
+
+    # (d) 全冷却探测恢复（K1 也 4003 后，进入全冷却再恢复 K0 应由最短冷却槽探测恢复）
+    _l1_clock[0] += 50.0  # 让 K0 剩余冷却 < K1
+    _up1.rules[(_L1_K1, "friends")] = (429, {"code": 4003, "message": "quota exhausted K1"})
+    _st_all4003, _r_all4003 = _local_http("POST", _l1_url + "/api/friends/find", {"server": 1, "friend": "d"}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 全部槽 friends 4003 返回真实 4003 响应体",
+          _st_all4003 == 429 and _r_all4003.get("code") == 4003)
+    # 恢复 K0，此时两槽均在冷却但 K0 剩余更短 -> 自动探测 K0 成功并清冷却
+    _up1.rules.pop((_L1_K0, "friends"), None)
+    _up1.calls.clear()
+    _st_prb, _r_prb = _local_http("POST", _l1_url + "/api/friends/find", {"server": 1, "friend": "e"}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 全冷却时探测剩余最短槽 K0 恢复 200 并清冷却",
+          _st_prb == 200 and _r_prb.get("code") == 200 and [c[0] for c in _up1.calls] == [_L1_K0]
+          and _local_http("GET", _l1_url + "/healthz")[1]["slots"][0]["friends_cooldown_s"] == 0)
+
+    # (e) 确定性业务码 3025 不切换、不重试
+    _up1.rules.clear()
+    _up1.path_rules["/api/friends/find"] = (200, {"code": 3025, "message": "好友码不存在"})
+    _up1.calls.clear()
+    _st_3025, _r_3025 = _local_http("POST", _l1_url + "/api/friends/find", {"server": 1, "friend": "none"}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 确定性业务码 3025 原样透传且绝不切槽重试",
+          _st_3025 == 200 and _r_3025.get("code") == 3025 and len(_up1.calls) == 1)
+    _up1.path_rules.clear()
+
+    # (f) K0 4005 / K1 4007 全局隔离绝不重打，全隔离直接返回 503 且零上游请求
+    _l1_pool.strategy = "failover"
+    _up1.rules[(_L1_K0, "*")] = (200, {"code": 4005, "message": "ip banned"})
+    _up1.calls.clear()
+    _st_b1, _r_b1 = _local_http("POST", _l1_url + "/api/season/list", {"server": 1}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 failover：K0 返回 4005 自动切 K1 成功",
+          _st_b1 == 200 and _r_b1.get("code") == 200 and [c[0] for c in _up1.calls] == [_L1_K0, _L1_K1])
+    _up1.calls.clear()
+    _local_http("POST", _l1_url + "/api/season/list", {"server": 1}, {"X-Proxy-Key": _L1_PKEY})
+    _local_http("POST", _l1_url + "/api/friends/find", {"server": 1, "friend": "x"}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 K0 4005 隔离后两域均绝不重打 K0",
+          all(c[0] == _L1_K1 for c in _up1.calls) and len(_up1.calls) == 2)
+
+    _up1.rules[(_L1_K1, "*")] = (200, {"code": 4007, "message": "token invalid"})
+    _st_b2, _r_b2 = _local_http("POST", _l1_url + "/api/season/list", {"server": 1}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 K1 4007 也被全局隔离", _r_b2.get("code") == 4007)
+    _up1.calls.clear()
+    _st_q503, _r_q503 = _local_http("POST", _l1_url + "/api/season/list", {"server": 1}, {"X-Proxy-Key": _L1_PKEY})
+    check("层1 全槽隔离返回 HTTP 503 且绝不向发上游探测",
+          _st_q503 == 503 and _up1.calls == [])
+
+    # (g) mtime 热加载替换/新增 key 自动清零隔离，旧 key 移除清理；ARONA_TOKENS 无文件兜底
+    _bump_write(_l1_tok_file, f"{_L1_K2}\n", step=3)
+    _st_hz3, _hz3 = _local_http("GET", _l1_url + "/healthz")
+    check("层1 mtime 热加载替换新 key 自动清零旧隔离并收缩为 1 槽",
+          _hz3.get("token_count") == 1 and _hz3.get("healthy_friends") == 1
+          and _hz3.get("healthy_raid") == 1 and _hz3["slots"][0]["quarantined_s"] == 0)
+
+    _env_pool = _proxy_mod.TokenPool(
+        os.path.join(_e2e_dir, "nonexistent_tokens.txt"),
+        env_tokens=f"{_L1_K0}, {_L1_K1}\n{_L1_K0}",
+        log_fn=_l1_logs.append,
+    )
+    check("层1 无文件时 ARONA_TOKENS 逗号/换行兜底解析去重", _env_pool.tokens(), [_L1_K0, _L1_K1])
+
+    # (h) 层 1 全链路零明文泄露校验
+    _l1_dump = json.dumps([_hz1, _hz2, _hz_cd, _hz3, _r_q503], ensure_ascii=False) + "\n".join(_l1_logs)
+    check("层1 /healthz + 错误响应 + 日志零明文 token/QQ/共享密钥泄露",
+          all(sec not in _l1_dump for sec in _L1_SECRETS))
+
+    # ---------- 18.2 层 2：clients/arona.py 多外部源池 + panel_api 脱敏回归 ----------
+    _l2_dir = os.path.join(_e2e_dir, "l2_pool")
+    os.makedirs(_l2_dir, exist_ok=True)
+    _l2_proxy_file = os.path.join(_l2_dir, arona_mod.PROXY_FILE)
+
+    _S0_URL = "https://relay-alpha.secret.internal:8443"
+    _S0_KEY = "L2_KEY_ALPHA_SECRET_111"
+    _S1_URL = "https://10.88.77.66:9443"
+    _S1_KEY = "L2_KEY_BETA_SECRET_222"
+    _S2_URL = "https://disabled-node.secret.internal"
+    _S2_KEY = "L2_KEY_DISABLED_SECRET_333"
+    _L2_SECRETS = (
+        _S0_URL, "relay-alpha.secret.internal", _S0_KEY,
+        _S1_URL, "10.88.77.66", _S1_KEY,
+        _S2_URL, "disabled-node.secret.internal", _S2_KEY,
+    )
+
+    # (a) 旧单源兼容
+    _bump_write(_l2_proxy_file, json.dumps({"url": _S0_URL, "key": _S0_KEY}), step=1)
+    check("层2 旧单源格式 _proxy_cfg 向后兼容", arona_mod._proxy_cfg(_l2_dir), (_S0_URL, _S0_KEY))
+    check("层2 旧单源格式 proxy_pool_status source_count=1", arona_mod.proxy_pool_status(_l2_dir)["source_count"], 1)
+
+    # (b) 简洁数组格式 + 过滤空 url / enabled=false
+    _bump_write(
+        _l2_proxy_file,
+        json.dumps([
+            {"url": _S0_URL, "key": _S0_KEY},
+            {"url": "", "key": "ignored"},
+            {"url": _S2_URL, "key": _S2_KEY, "enabled": False},
+            {"url": _S1_URL, "key": _S1_KEY},
+        ]),
+        step=2,
+    )
+    _pool_arr = arona_mod._proxy_pool(_l2_dir)
+    check("层2 数组格式解析过滤空 url 与 enabled=false",
+          len(_pool_arr["endpoints"]) == 2 and _pool_arr["strategy"] == "round_robin"
+          and [e["id"] for e in _pool_arr["endpoints"]] == ["source#0", "source#1"])
+
+    # (c) 推荐多源对象格式（含恶意敏感 name 脱敏校验）
+    _bump_write(
+        _l2_proxy_file,
+        json.dumps({
+            "strategy": "round_robin",
+            "cooldown_4003": 300,
+            "cooldown_error": 60,
+            "cooldown_ban": 1800,
+            "proxies": [
+                {"name": "relay-1", "url": _S0_URL, "key": _S0_KEY, "enabled": True},
+                {"name": "https://10.88.77.66:9443", "url": _S1_URL, "key": _S1_KEY, "enabled": True},
+                {"name": "disabled-bak", "url": _S2_URL, "key": _S2_KEY, "enabled": False},
+            ],
+        }),
+        step=3,
+    )
+    _st_l2 = arona_mod.proxy_pool_status(_l2_dir)
+    check("层2 推荐多源对象解析且敏感 name 自动脱敏为 source#1",
+          _st_l2["mode"] == "proxy" and _st_l2["source_count"] == 2
+          and [_s["label"] for _s in _st_l2["sources"]] == ["relay-1", "source#1"])
+    check("层2 proxy_pool_status 零 URL/IP/Key 泄露",
+          all(sec not in json.dumps(_st_l2, ensure_ascii=False) for sec in _L2_SECRETS))
+
+    # (d) 层 2 轮询 / failover / 按域 4003 / 502 / 401 / 4005 / 3025 / mtime 热加载行为
+    _l2_calls: list[tuple[str, str]] = []
+    _l2_behaviors: dict[tuple[str, str], object] = {}
+
+    def _mock_l2_urlopen(req, timeout=25):
+        u = getattr(req, "full_url", str(req))
+        base = _S0_URL if u.startswith(_S0_URL) else (_S1_URL if u.startswith(_S1_URL) else u)
+        path = u[len(base):]
+        dom = arona_mod._quota_domain(path)
+        _l2_calls.append((base, path))
+        beh = _l2_behaviors.get((base, dom)) or _l2_behaviors.get((base, path)) or _l2_behaviors.get((base, "*"))
+        if callable(beh):
+            return beh(u)
+        if isinstance(beh, Exception):
+            raise beh
+        if isinstance(beh, dict):
+            return _FakeJsonResp(beh)
+        return _FakeJsonResp({"code": 200, "data": [{"ok": True}]})
+
+    arona_mod.urllib.request.urlopen = _mock_l2_urlopen
+    try:
+        arona_mod.clear_cache()
+        # round_robin 轮询
+        arona_mod._post("/api/friends/find", {"server": 1, "friend": "u1"}, _l2_dir, use_cache=False)
+        arona_mod._post("/api/friends/find", {"server": 1, "friend": "u2"}, _l2_dir, use_cache=False)
+        check("层2 round_robin 在源0与源1间轮询",
+              [c[0] for c in _l2_calls], [_S0_URL, _S1_URL])
+
+        # 源0 friends 4003 自动切源1，且源0仍可服务 raid
+        _l2_calls.clear()
+        _l2_behaviors[(_S0_URL, "friends")] = {"code": 4003, "message": "quota exhausted"}
+        _r_sw = arona_mod._post("/api/friends/find", {"server": 1, "friend": "u3"}, _l2_dir, use_cache=False)
+        check("层2 源0 friends 4003 自动切源1成功",
+              _r_sw.get("code") == 200 and [c[0] for c in _l2_calls] == [_S0_URL, _S1_URL])
+        _ps_after_4003 = arona_mod.proxy_pool_status(_l2_dir)
+        check("层2 源0 仅 friends 冷却：healthy_friends=1, healthy_raid=2",
+              (_ps_after_4003["healthy_friends"], _ps_after_4003["healthy_raid"]), (1, 2))
+        _l2_calls.clear()
+        arona_mod._post("/api/season/list", {"server": 1}, _l2_dir, use_cache=False)
+        arona_mod._post("/api/season/list", {"server": 2}, _l2_dir, use_cache=False)
+        check("层2 源0 friends 冷却时 raid 域仍正常轮询两源",
+              set(c[0] for c in _l2_calls), {_S0_URL, _S1_URL})
+
+        # 源0 HTTP 502 自动切源1
+        arona_mod.clear_cache()
+        _l2_behaviors.clear()
+        _l2_calls.clear()
+        _l2_behaviors[(_S0_URL, "*")] = arona_mod.urllib.error.HTTPError(
+            _S0_URL + "/api/season/list", 502, "Bad Gateway", {}, _io.BytesIO(b"bad gateway")
+        )
+        _r_502 = arona_mod._post("/api/season/list", {"server": 1}, _l2_dir, use_cache=False)
+        check("层2 源0 HTTP 502 短冷却并自动切源1成功",
+              _r_502.get("code") == 200 and [c[0] for c in _l2_calls] == [_S0_URL, _S1_URL]
+              and arona_mod.proxy_pool_status(_l2_dir)["sources"][0]["error_cooldown_s"] > 0)
+
+        # 源0 4005 / 401 长隔离不探测，切换源1
+        arona_mod.clear_cache()
+        _l2_behaviors.clear()
+        _l2_calls.clear()
+        _l2_behaviors[(_S0_URL, "*")] = {"code": 4005, "message": f"banned {_S0_URL} {_S0_KEY}"}
+        _r_4005 = arona_mod._post("/api/friends/find", {"server": 1, "friend": "u4"}, _l2_dir, use_cache=False)
+        check("层2 源0 4005 长隔离并自动切源1成功",
+              _r_4005.get("code") == 200 and arona_mod.proxy_pool_status(_l2_dir)["sources"][0]["quarantined_s"] > 0)
+        _l2_calls.clear()
+        arona_mod._post("/api/season/list", {"server": 1}, _l2_dir, use_cache=False)
+        check("层2 源0 隔离后后续请求绝不重打源0", [c[0] for c in _l2_calls], [_S1_URL])
+
+        # 3025 确定性业务码不切源、不重试
+        arona_mod.clear_cache()
+        _l2_behaviors.clear()
+        _l2_calls.clear()
+        _l2_behaviors[(_S0_URL, "*")] = {"code": 3025, "message": "好友码不存在"}
+        _err_3025 = ""
+        try:
+            arona_mod._post("/api/friends/find", {"server": 1, "friend": "missing"}, _l2_dir, use_cache=False)
+        except Exception as _e:
+            _err_3025 = str(_e)
+        check("层2 3025 不切换源、不重试且报错保留业务信息",
+              len(_l2_calls) == 1 and "好友码不存在" in _err_3025)
+
+        # HTTP 401 中转密钥错误触发长隔离 -> mtime 热加载换新 key 自动清旧隔离并切 failover
+        arona_mod.clear_cache()
+        _l2_behaviors.clear()
+        _l2_calls.clear()
+        _l2_behaviors[(_S0_URL, "*")] = arona_mod.urllib.error.HTTPError(
+            _S0_URL + "/api/season/list", 401, "Unauthorized", {}, _io.BytesIO(b'{"code":401,"message":"bad key"}')
+        )
+        _r_401 = arona_mod._post("/api/season/list", {"server": 1}, _l2_dir, use_cache=False)
+        check("层2 源0 HTTP 401 长隔离并自动切源1成功",
+              _r_401.get("code") == 200 and arona_mod.proxy_pool_status(_l2_dir)["sources"][0]["quarantined_s"] > 0)
+
+        # failover 策略 + mtime 热加载清除被改源的旧隔离
+        _bump_write(
+            _l2_proxy_file,
+            json.dumps({
+                "strategy": "failover",
+                "proxies": [
+                    {"name": "primary", "url": _S0_URL, "key": _S0_KEY + "_ROTATED", "enabled": True},
+                    {"name": "backup", "url": _S1_URL, "key": _S1_KEY, "enabled": True},
+                ],
+            }),
+            step=4,
+        )
+        _l2_behaviors.clear()
+        _l2_calls.clear()
+        arona_mod._post("/api/season/list", {"server": 1}, _l2_dir, use_cache=False)
+        arona_mod._post("/api/season/list", {"server": 2}, _l2_dir, use_cache=False)
+        _ps_after_reload = arona_mod.proxy_pool_status(_l2_dir)
+        check("层2 failover 始终优先走健康主源且 mtime 热加载自动清旧隔离",
+              [c[0] for c in _l2_calls] == [_S0_URL, _S0_URL]
+              and _ps_after_reload["strategy"] == "failover"
+              and _ps_after_reload["sources"][0]["quarantined_s"] == 0)
+
+        # panel/monitor 与 panel/sources/status 暴露多源池状态且零明文泄露
+        _p_ctx2 = H.FakeContext(support_web_api=True)
+        _p_inst2 = H.new_instance(main, _l2_dir, config={"font": {"auto_download": False}, "review": {"enable": False}}, context=_p_ctx2)
+        _p_inst2.font_dir = _l2_dir
+        _p_inst2._kick_review_sync = lambda: None
+        _mon2 = asyncio.run(H.call_web_api(_p_ctx2, "GET", "panel/monitor"))
+        _src2 = asyncio.run(H.call_web_api(_p_ctx2, "GET", "panel/sources/status"))
+        _mon2_dump = json.dumps({"mon": _mon2, "src": _src2}, ensure_ascii=False)
+        _ar2 = _mon2["streams"]["arona"]
+        check("层2 panel/monitor 暴露多源池脱敏字段（source_count/strategy/healthy_*）",
+              _ar2["mode"] == "proxy" and _ar2["source_count"] == 2 and _ar2["strategy"] == "failover"
+              and _ar2["healthy_friends"] == 2 and _ar2["healthy_raid"] == 2
+              and _src2["arona"]["source_count"] == 2)
+        check("层2 panel/monitor + sources/status 严苛脱敏（零 URL/IP/Key 泄露，含禁用源）",
+              all(sec not in _mon2_dump for sec in _L2_SECRETS))
+    finally:
+        arona_mod.urllib.request.urlopen = _orig_urlopen_18
+        arona_mod.clear_cache()
+
+    # ---------- 18.3 双层联合端到端测试（2 个真实 proxy.py × 2 Key = 4 Key + mock 上游） ----------
+    _up_e2e = _MockAronaUpstream()
+    _up_e2e_t, _up_e2e_url = _start_bg_server(_up_e2e)
+    _bg_servers.append((_up_e2e, _up_e2e_t))
+
+    _A1, _A2 = "200001001:E2E_KEY_A1", "200001002:E2E_KEY_A2"
+    _B1, _B2 = "200002001:E2E_KEY_B1", "200002002:E2E_KEY_B2"
+    _R1_PKEY, _R2_PKEY = "E2E_RELAY1_SECRET_KEY", "E2E_RELAY2_SECRET_KEY"
+
+    _tok_r1 = os.path.join(_e2e_dir, "r1_tokens.txt")
+    _tok_r2 = os.path.join(_e2e_dir, "r2_tokens.txt")
+    _bump_write(_tok_r1, f"{_A1}\n{_A2}\n", step=1)
+    _bump_write(_tok_r2, f"{_B1}\n{_B2}\n", step=1)
+
+    _e2e_logs: list[str] = []
+    _pool_r1 = _proxy_mod.TokenPool(_tok_r1, strategy="round_robin", cooldown_4003=600.0, cooldown_ban=3600.0, log_fn=_e2e_logs.append)
+    _pool_r2 = _proxy_mod.TokenPool(_tok_r2, strategy="round_robin", cooldown_4003=600.0, cooldown_ban=3600.0, log_fn=_e2e_logs.append)
+
+    _srv_r1 = _proxy_mod.Server(("127.0.0.1", 0), _proxy_mod.Handler, pool=_pool_r1, shared_key=_R1_PKEY, upstream=_up_e2e_url, opener=_local_opener)
+    _srv_r2 = _proxy_mod.Server(("127.0.0.1", 0), _proxy_mod.Handler, pool=_pool_r2, shared_key=_R2_PKEY, upstream=_up_e2e_url, opener=_local_opener)
+    _t_r1, _url_r1 = _start_bg_server(_srv_r1)
+    _t_r2, _url_r2 = _start_bg_server(_srv_r2)
+    _bg_servers.extend([(_srv_r1, _t_r1), (_srv_r2, _t_r2)])
+
+    _e2e_client_dir = os.path.join(_e2e_dir, "client_data")
+    os.makedirs(_e2e_client_dir, exist_ok=True)
+    _bump_write(
+        os.path.join(_e2e_client_dir, arona_mod.PROXY_FILE),
+        json.dumps({
+            "strategy": "round_robin",
+            "cooldown_4003": 300,
+            "cooldown_error": 60,
+            "cooldown_ban": 1800,
+            "proxies": [
+                {"name": "relay-1", "url": _url_r1, "key": _R1_PKEY, "enabled": True},
+                {"name": "relay-2", "url": _url_r2, "key": _R2_PKEY, "enabled": True},
+            ],
+        }),
+        step=1,
+    )
+
+    # 1) 正常情况下 4 次 friends 请求级联轮询覆盖全部 4 把 Key
+    _up_e2e.calls.clear()
+    for _i in range(4):
+        _res_rr = arona_mod._post("/api/friends/find", {"server": 1, "friend": f"f{_i}"}, _e2e_client_dir, use_cache=False)
+        check(f"双层E2E 正常轮询第 {_i + 1} 次 200", _res_rr.get("code"), 200)
+    check("双层E2E 4 次请求均匀覆盖 2 外部源 × 2 Key = 全部 4 把 Key",
+          set(c[0] for c in _up_e2e.calls), {_A1, _A2, _B1, _B2})
+
+    # 2) 逐级耗尽前 3 把 Key 的 friends 额度（A1, A2, B1 -> 4003），单次请求无缝穿透由第 4 把 B2 成功！
+    _up_e2e.rules[(_A1, "friends")] = (200, {"code": 4003, "message": "A1 quota exhausted"})
+    _up_e2e.rules[(_A2, "friends")] = (200, {"code": 4003, "message": "A2 quota exhausted"})
+    _up_e2e.rules[(_B1, "friends")] = (200, {"code": 4003, "message": "B1 quota exhausted"})
+    _up_e2e.calls.clear()
+    _res_cascade = arona_mod._post("/api/friends/find", {"server": 1, "friend": "cascade_ok"}, _e2e_client_dir, use_cache=False)
+    check("双层E2E 前 3 把 Key friends 4003 无缝级联穿透至第 4 把 B2 返回 200",
+          _res_cascade.get("code") == 200 and _up_e2e.calls[-1] == (_B2, "/api/friends/find")
+          and set(c[0] for c in _up_e2e.calls) == {_A1, _A2, _B1, _B2})
+
+    # 后续 friends 请求直接命中仅剩健康的 relay-2/B2（不再重打已冷却的 A1/A2/B1）
+    _up_e2e.calls.clear()
+    _res_b2_direct = arona_mod._post("/api/friends/find", {"server": 1, "friend": "direct_b2"}, _e2e_client_dir, use_cache=False)
+    check("双层E2E 冷却生效：下一次 friends 直接命中 B2（零多余重试）",
+          _res_b2_direct.get("code") == 200 and _up_e2e.calls == [(_B2, "/api/friends/find")])
+
+    # 3) 前 3 把 Key 在 friends 耗尽的同时，依然全部正常服务 raid 域！
+    _up_e2e.calls.clear()
+    for _srv_id in (1, 2, 3, 5):
+        _res_raid = arona_mod._post("/api/season/list", {"server": _srv_id}, _e2e_client_dir, use_cache=False)
+        check(f"双层E2E friends 冷却期间 raid(server={_srv_id}) 200", _res_raid.get("code"), 200)
+    check("双层E2E 前 3 把 Key 继续正常服务 raid 域（4 把全命中）",
+          set(c[0] for c in _up_e2e.calls), {_A1, _A2, _B1, _B2})
+
+    # 4) 检查两台中转 /healthz 与客户端池状态一致且零明文泄露
+    _, _hz_r1 = _local_http("GET", _url_r1 + "/healthz")
+    _, _hz_r2 = _local_http("GET", _url_r2 + "/healthz")
+    _e2e_client_st = arona_mod.proxy_pool_status(_e2e_client_dir)
+    check("双层E2E relay-1 /healthz 反映 friends=0/2, raid=2/2",
+          (_hz_r1["healthy_friends"], _hz_r1["healthy_raid"], _hz_r1["token_count"]), (0, 2, 2))
+    check("双层E2E relay-2 /healthz 反映 friends=1/2, raid=2/2",
+          (_hz_r2["healthy_friends"], _hz_r2["healthy_raid"], _hz_r2["token_count"]), (1, 2, 2))
+    check("双层E2E 客户端池状态反映 friends=1/2, raid=2/2",
+          (_e2e_client_st["healthy_friends"], _e2e_client_st["healthy_raid"], _e2e_client_st["source_count"]), (1, 2, 2))
+
+    # 5) 第 4 把 B2 也 friends 4003 -> 触发全局 friends 域短熔断，而 raid 域仍正常！
+    _up_e2e.rules[(_B2, "friends")] = (200, {"code": 4003, "message": "B2 quota exhausted"})
+    _err_all4 = ""
+    try:
+        arona_mod._post("/api/friends/find", {"server": 1, "friend": "all4_out"}, _e2e_client_dir, use_cache=False)
+    except Exception as _e:
+        _err_all4 = str(_e)
+    check("双层E2E 全部 4 把 Key friends 耗尽后触发 friends 域短熔断",
+          arona_mod.is_quota_error(_err_all4)
+          and arona_mod.quota_cooldown_remaining("friends") > 0
+          and arona_mod.quota_cooldown_remaining("raid") == 0)
+    _res_raid_after_all4 = arona_mod._post("/api/season/list", {"server": 6}, _e2e_client_dir, use_cache=False)
+    check("双层E2E 全部 friends 熔断后 raid 域仍正常 200", _res_raid_after_all4.get("code"), 200)
+
+    _e2e_all_secrets = (_A1, _A2, _B1, _B2, _R1_PKEY, _R2_PKEY, _url_r1, _url_r2)
+    _e2e_dump = json.dumps([_hz_r1, _hz_r2, _e2e_client_st, _err_all4], ensure_ascii=False) + "\n".join(_e2e_logs)
+    check("双层E2E 全链路状态/日志/报错零明文 Key/Token/中转URL 泄露",
+          all(sec not in _e2e_dump for sec in _e2e_all_secrets))
+finally:
+    for _s, _th in reversed(_bg_servers):
+        _stop_bg_server(_s, _th)
+    arona_mod.MIN_INTERVAL = _orig_min_interval
+    arona_mod.urllib.request.urlopen = _orig_urlopen_18
+    arona_mod.clear_cache()
+    if _orig_no_proxy is None:
+        os.environ.pop("NO_PROXY", None)
+    else:
+        os.environ["NO_PROXY"] = _orig_no_proxy
+    if _orig_no_proxy_lo is None:
+        os.environ.pop("no_proxy", None)
+    else:
+        os.environ["no_proxy"] = _orig_no_proxy_lo
+    shutil.rmtree(_e2e_dir, ignore_errors=True)
 
 # ---------------------------------------------------------------- 汇总
 print()

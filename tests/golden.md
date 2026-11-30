@@ -111,4 +111,40 @@ python tests/selfcheck.py
 | `/ba 查玩家 <字母数字好友码> [区服]` / `/ba 刷新好友码` | `friends/findRank`、`friends/refresh` 必带 `server`；刷新绕过并清旧缓存；报错不再误称「纯数字」 |
 | `/ba Swimsuit Hoshino ex` | 带空格英文名 + 槽位正确解析为 `星野（泳装）` EX 技能 |
 | `/ba 档案\|礼物\|材料\|碎片\|召唤物`、`/ba 生日`、`/ba boss 大蛇`、`/ba 日程 日服`、`/ba 筛选 神秘 室内 SS 输出`、`/ba 对比 若藻 未花` | B/C/D 组 10 项百科查询准确输出（对比含生命值/治愈力/射程，复刻活动不重复拼 `（复刻）`） |
-| `/ba 卡片 状态` / `/ba 卡片 预生成` | 查看 `cards_index.db` 已就绪 / 待更新 / 未生成统计；上游单角色变更仅重绘变动角色并清理旧 PNG |
+| `/ba 卡片 状态` / `/ba 卡片 预生成` | 查看 `cards_index.db` 已就绪 / 待更新 / 未生成统计；上游单角色变更仅重绘变动角色并清理旧 PNG（仅管理员可用） |
+
+## J. 规范化 `/ba` 指令组与独立设置面板（`pages/settings/`）
+
+| 场景 / 输入 | 期望 |
+|---|---|
+| AstrBot WebUI「管理行为 → 指令」 | 展开 `ba` 指令组（单层 29 条子指令：23 条公开查询 + 6 条管理员维护），无顶层散落冲突项；每条均含中文描述、别名与准确权限徽章 |
+| `/ba`（无参数） | AstrBot 指令组自动列出完整子指令树并截断；`/ba 帮助` 输出分层用法说明 |
+| `/ba 技能 若藻 ns` / `/ba 若藻 ns` | 规范子指令与低优先级（`priority=-10`）简写兜底均返回普通技能逐级数值，且即使关闭 `fuzzy.enable` 仍可用、零重复响应 |
+| `/ba 局外面板 若藻` / `/ba 局内面板 若藻` | 通过 `面板` 子指令别名保留触发词，严格仅输出对应局外/局内块 |
+| 非管理员发 `/ba 字体` / `/ba 卡片状态` / `/ba 卡片预生成` / `/ba 卡片重绘 若藻` / `/ba 刷新数据` / `/ba 清缓存` / `/ba 卡片 若藻 重绘` / 免斜杠 `卡片状态` / `ba 清缓存` | 全部被权限守卫拦截提示仅限管理员，绝不绕过鉴权 |
+| 管理员发 `/ba 清缓存 [内存\|查询\|会话\|素材\|测评图\|全部]` / `/ba 卡片重绘 <角色>` / `/ba 刷新数据` / `/ba 卡片状态` / `/ba 卡片预生成 [强制\|停止]` / `/ba 字体 [修复]` | 正常执行维护并返回结构化报告（卡片状态含 `排版 v2`、最新渲染时间、平均耗时与素材体积） |
+| WebUI 禁用某子指令（如 `面板` 或 `刷新数据`）后发 `/ba 面板 若藻` | 低优先级兜底屏蔽已注册子指令词条，绝不复活已被禁用的子指令 |
+
+## K. 系统运行监视控制台、侧边栏入口与好友码查询根治
+
+| 场景 / 输入 | 期望 |
+|---|---|
+| 侧边栏「扩展功能」与插件详情「插件可视化视图」 | `.astrbot-plugin/i18n/{zh-CN,en-US}.json` 同时声明 `metadata`/`views.settings`/`pages.settings`，平铺模式、按插件分组模式与组件详情页均显示中文「蔚蓝档案数值查询」，零英文 `settings` 露出 |
+| 点击侧边栏进入控制台首屏 | `index.html` 中 `/api/plugin/page/bridge-sdk.js` 位于 `<script defer src="./app.js">` 之前且 `app.js` 动态 `getBridge()`，首屏零 `const bridge = null` 报错，默认激活 Tab 1「运行监视与运维总览」 |
+| Tab 1 监视大盘（`GET panel/monitor`） | 展示 4 顶部 KPI、6 条数据流（SchaleDB 10 张表可展开+ETag/1h探测/7d兜底、kivo 24h、gamekee 7d+角评版本分布、arona 脱敏模式、bilibili 缓存、font 体积/缺字）、全局下次自动更新实时倒计时、卡片排版版本 `v2` 与渲染时间、8 项内存缓存 + 6 项白名单磁盘缓存、50 条运维日志 |
+| 管理员缓存清理（`POST panel/cache/clear`） | `memory` / `query` / `sessions` / `card_assets` / `review_images` 清理后计数真实归零/释放 MB，**绝不删除** `arona_token.txt`、`arona_proxy.json`、`aliases.json`、`cards_prebuilt/`、`cards_index.db`、`review_cards.json` |
+| 管理员全源刷新 / 单卡重绘 / 卡片启停 / Arona 自检 / 字体修复 | 全部 18 条 Web API（7 GET + 11 POST）无顶层 `"data"` 键、零凭据/主机泄露（`leak_count=0`）、零 XSS / 外链 CDN；单卡重绘实时刷新 `rendered_at` 与日志 |
+| 好友码查询（`/ba 查玩家 p6xq9v2` / `query_ba_player("p6xq9v2", "国服"或"B服")`） | 主调 `/api/friends/find`（不再先调 `findRank` 必炸）；B服 `server=2` 自动归一化为 `1` 发给上游，并由响应体 `data.server=2` 反标显示为「B服」；未收录码刷新自动回退 `find` 收录 |
+| 上游 `code=4003` 令牌额度用尽 / 错码 `3025` | `clients/arona.py` 对 `4003` 启动 45s 短熔断冷却拦截重复请求；`query_ba_player` 失败一律返回 `stop_retry=True`（4003 附 `quota_exhausted=True`）禁止 LLM 盲目轮询全服 |
+| 自然泛指令好友码与 DevName 隔离 | `p6xq9v2 查练度`、`查一下 p6xq9v2 练度`、`B服 p6xq9v2 练度`、`查好友码p6xq9v2`、`刷新 p6xq9v2` 准确路由；裸 `p6xq9v2` 不误触；`CH0252面板` / `CH0252档案` 仍正确路由到角色面板/档案不被玩家查询劫持 |
+
+## L. 双层轮询与按域故障转移（`arona-relay 0.9.1` 多 Key + `clients/arona.py` 多外部源池）
+
+| 场景 / 输入 | 期望 |
+|---|---|
+| 层 1：中转机 `config/arona_token.txt` 单行或多行多 Key（含空行/`#` 注释/重复行） | 100% 兼容旧单行格式；多行按顺序去重加载，支持 `round_robin` / `failover`；按 `(mtime_ns, size, ino)` 热加载免重启容器（新增/替换自动清零冷却，移除自动清理）；无文件时支持 `ARONA_TOKENS` 兜底 |
+| 层 1：某槽位 `friends` 返回 `4003` 或 `4005`/`4007` | `4003` 仅冷却 `(slot, friends)` 并单请求无缝切下一槽位，原槽位仍正常服务 `raid`（`/api/season/list` 等）；`4005`/`4007` 全局隔离绝不重打或探测，全隔离返回 `503` 零上游请求；确定性业务码 `3025`/`3005` 不切换原样透传 |
+| 层 1：`GET /healthz` 与容器日志 | 保留旧字段 `ok`/`version`/`upstream`/`token_loaded`/`shared_key_set`，新增 `strategy`/`token_count`/`healthy_friends`/`healthy_raid`/`slots`，严格零明文 token/QQ/共享密钥泄露 |
+| 层 2：`arona_proxy.json` 三格式与多源热加载 | 100% 兼容旧单源 `{"url","key"}`，支持推荐多源对象 `{"strategy","proxies":[...]}` 与数组 `[{"url","key"},...]`；自动过滤 `enabled:false` 与空 `url`；按 `(mtime_ns, size)` 热加载免重启 AstrBot |
+| 层 2：多外部源按域故障转移与面板脱敏 | 源#0 `friends` `4003` 自动切源#1 且源#0 仍服务 `raid`；源#0 `502`/`503`/超时短冷却切源#1；源#0 `401`/`4005`/`4007` 长隔离绝不探测；`3025` 不重试；`panel/monitor`、`panel/sources/status` 与 `tools/arona_check.sh --status-only` 展示多源池状态且对敏感 `name` 自动脱敏为 `source#N`（`leak_count=0`） |
+| 双层 2×2=4 Key 联合级联 | 2 台 `arona-relay 0.9.1`（各 2 把 Key）+ 插件多源池：正常请求覆盖全部 4 把 Key；前 3 把 `friends` 4003 额度耗尽后单次请求无缝穿透由第 4 把 200 成功，且前 3 把继续正常服务 `raid` 域 |
