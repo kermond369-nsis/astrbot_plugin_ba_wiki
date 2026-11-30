@@ -552,6 +552,63 @@ SRV_CASES = [
 for raw_s, want_s in SRV_CASES:
     check(f"extract_server({raw_s!r})", arona_mod.extract_server(raw_s), want_s)
 
+# 7a2. parse_server_intent：精确区服 vs 歧义国际服统称 vs 组合写法（长词优先、不误反问）
+check("INTL_SERVER_CHOICES 为 5 个独立国际子服",
+      arona_mod.INTL_SERVER_CHOICES,
+      ((5, "全球服"), (6, "港澳台"), (7, "韩服"), (8, "亚服"), (9, "北美服")))
+check("PLAYER_SERVER_CHOICES 为 7 个标准区服",
+      len(arona_mod.PLAYER_SERVER_CHOICES) == 7
+      and [sid for sid, _lbl in arona_mod.PLAYER_SERVER_CHOICES] == [1, 3, 5, 6, 7, 8, 9])
+INTENT_EXACT = [
+    ("国服", 1, ""),
+    ("官服", 1, ""),
+    ("B服", 2, ""),
+    ("b服", 2, ""),
+    ("bilibili服", 2, ""),
+    ("b站服", 2, ""),
+    ("日服", 3, ""),
+    ("日文服", 3, ""),
+    ("全球服 若藻", 5, "若藻"),
+    ("全球 若藻", 5, "若藻"),
+    ("global 若藻", 5, "若藻"),
+    ("港澳台 若藻", 6, "若藻"),
+    ("台服 若藻", 6, "若藻"),
+    ("繁中服 若藻", 6, "若藻"),
+    ("tw 若藻", 6, "若藻"),
+    ("韩服 若藻", 7, "若藻"),
+    ("韩国服 若藻", 7, "若藻"),
+    ("kr 若藻", 7, "若藻"),
+    ("亚服 若藻", 8, "若藻"),
+    ("亚洲服 若藻", 8, "若藻"),
+    ("asia 若藻", 8, "若藻"),
+    ("北美服 若藻", 9, "若藻"),
+    ("北美 若藻", 9, "若藻"),
+    ("na 若藻", 9, "若藻"),
+    ("国际服 港澳台", 6, ""),
+    ("国际服北美", 9, ""),
+    ("若藻 国际服 港澳台 总力战", 6, "若藻 总力战"),
+    ("国际服(全球) 港澳台", 6, ""),
+    ("海外服 韩服", 7, ""),
+    ("国际服 全球服", 5, ""),
+]
+for raw_i, want_sid, want_rest in INTENT_EXACT:
+    got_i = arona_mod.parse_server_intent(raw_i)
+    check(f"parse_server_intent 精确({raw_i!r})",
+          (got_i["ambiguous"], got_i["server_id"], got_i["rest"], got_i["choices"]),
+          (False, want_sid, want_rest, ()))
+
+for amb_w in ("国际服(全球)", "国际服（全球）", "国际服", "国际区", "国际", "海外服", "外服"):
+    got_a = arona_mod.parse_server_intent(f"若藻 {amb_w} 总力战")
+    check(f"parse_server_intent 歧义({amb_w!r})",
+          (got_a["ambiguous"], got_a["kind"], got_a["server_id"], got_a["rest"], got_a["choices"]),
+          (True, "intl", None, "若藻 总力战", arona_mod.INTL_SERVER_CHOICES))
+
+for none_w in ("p6xq9v2", "Hina", "Kanna", "若藻"):
+    got_n = arona_mod.parse_server_intent(none_w)
+    check(f"parse_server_intent 未提及({none_w!r})",
+          (got_n["ambiguous"], got_n["server_id"], got_n["matched"], got_n["rest"]),
+          (False, None, "", none_w))
+
 # 7b. 5 类助战枚举精确校准与提取
 check("ASSIST_TYPE_LABEL 含 5 类精确枚举", arona_mod.ASSIST_TYPE_LABEL,
       {2: "总力战", 15: "战术考试", 24: "无限制决战", 11: "占领战", 0: "全部"})
@@ -1073,6 +1130,136 @@ try:
     out = run_ba("刷新好友码 alhu4mb 官服")
     check("刷新好友码输出刷新标记", "已强制刷新" in out[0] and ("refresh_friend", "alhu4mb", 1) in CALLS)
 
+    # 7e. 好友码与助战区服缺失/国际服歧义 0 请求反问 + 多轮续查回归
+    # (1) /ba 查玩家 p6xq9v2（无区服）-> 0 上游调用 -> 反问 7 项 -> 回复 1 / B服 / 4 / /ba 港澳台 / 国际服 续查
+    CALLS.clear()
+    out_p_miss = run_ba("查玩家 p6xq9v2", umo="umo-pl-1")
+    check("查玩家无区服：0 上游调用并反问 7 项",
+          len(CALLS) == 0 and "1. 国服（官服/B服）" in out_p_miss[0] and "4. 港澳台" in out_p_miss[0]
+          and "7. 北美服" in out_p_miss[0] and inst._pending_player_get("umo-pl-1") is not None)
+    ev_pl_1 = asyncio.run(H.run_fuzzy(inst, "1", umo="umo-pl-1", is_group=True, wake=False))
+    check("查玩家无区服回复 1 立刻续查 server=1 并 stop_event",
+          ev_pl_1.is_stopped() is True and CALLS == [("player_detail", "p6xq9v2", 1)]
+          and inst._pending_player_get("umo-pl-1") is None)
+
+    CALLS.clear()
+    run_ba("查玩家 p6xq9v2", umo="umo-pl-2")
+    check("查玩家无区服再次触发仍 0 调用", len(CALLS), 0)
+    ev_pl_b = asyncio.run(H.run_fuzzy(inst, "B服", umo="umo-pl-2", is_group=True, wake=False))
+    check("查玩家无区服回复 B服 立刻续查 server=2",
+          ev_pl_b.is_stopped() is True and CALLS == [("player_detail", "p6xq9v2", 2)])
+
+    CALLS.clear()
+    run_ba("查玩家 p6xq9v2", umo="umo-pl-3")
+    ev_pl_4 = asyncio.run(H.run_fuzzy(inst, "4", umo="umo-pl-3", is_group=True, wake=False))
+    check("查玩家无区服回复 4（港澳台）立刻续查 server=6",
+          ev_pl_4.is_stopped() is True and CALLS == [("player_detail", "p6xq9v2", 6)])
+
+    # 兼容 /ba <编号或区服名> 直接回复（真实 AstrBot fuzzy_listener 兜底路径 + ba_cmd 直调路径）
+    CALLS.clear()
+    run_ba("查玩家 p6xq9v2", umo="umo-pl-slash")
+    ev_pl_slash = H.FakeEvent("ba 港澳台", umo="umo-pl-slash", raw_message_str="/ba 港澳台")
+    async def _run_slash_reply():
+        async for _ in inst.fuzzy_listener(ev_pl_slash):
+            pass
+    asyncio.run(_run_slash_reply())
+    check("查玩家回复 /ba 港澳台（fuzzy 兜底）续查 server=6 并 stop_event",
+          ev_pl_slash.is_stopped() is True and CALLS == [("player_detail", "p6xq9v2", 6)])
+
+    CALLS.clear()
+    run_ba("查玩家 p6xq9v2", umo="umo-pl-bacmd")
+    out_pl_bacmd = run_ba("4", umo="umo-pl-bacmd")
+    check("查玩家回复 /ba 4（ba_cmd 路径）续查 server=6",
+          bool(out_pl_bacmd) and CALLS == [("player_detail", "p6xq9v2", 6)])
+
+    # 在 7 项反问后仍回复「国际服」-> 0 调用细化为 5 个国际子服 -> 再回「北美服」续查 server=9
+    CALLS.clear()
+    run_ba("查玩家 p6xq9v2", umo="umo-pl-refine")
+    ev_ref = asyncio.run(H.run_fuzzy(inst, "国际服", umo="umo-pl-refine", is_group=True, wake=False))
+    check("7 项后回复国际服：0 调用并细化反问 5 个国际子服",
+          len(CALLS) == 0 and ev_ref.is_stopped() is True and "1. 全球服" in ev_ref.results[0] and "5. 北美服" in ev_ref.results[0])
+    ev_ref2 = asyncio.run(H.run_fuzzy(inst, "北美服", umo="umo-pl-refine", is_group=True, wake=False))
+    check("细化后回复北美服续查 server=9",
+          ev_ref2.is_stopped() is True and CALLS == [("player_detail", "p6xq9v2", 9)])
+
+    # (2) /ba 查玩家 p6xq9v2 国际服 -> 0 调用反问 5 子服 -> 回 2 / 港澳台 续查 server=6
+    CALLS.clear()
+    out_p_intl = run_ba("查玩家 p6xq9v2 国际服", umo="umo-pl-intl1")
+    check("查玩家国际服：0 上游调用并反问 5 个国际子服",
+          len(CALLS) == 0 and "1. 全球服" in out_p_intl[0] and "2. 港澳台" in out_p_intl[0] and "5. 北美服" in out_p_intl[0])
+    ev_pi_2 = asyncio.run(H.run_fuzzy(inst, "2", umo="umo-pl-intl1", is_group=True, wake=False))
+    check("查玩家国际服回复 2 续查 server=6",
+          ev_pi_2.is_stopped() is True and CALLS == [("player_detail", "p6xq9v2", 6)])
+
+    CALLS.clear()
+    run_ba("查玩家 p6xq9v2 海外服", umo="umo-pl-intl2")
+    check("查玩家海外服：0 上游调用", len(CALLS), 0)
+    ev_pi_tw = asyncio.run(H.run_fuzzy(inst, "港澳台", umo="umo-pl-intl2", is_group=True, wake=False))
+    check("查玩家海外服回复 港澳台 续查 server=6",
+          ev_pi_tw.is_stopped() is True and CALLS == [("player_detail", "p6xq9v2", 6)])
+
+    # (3) /ba 刷新好友码 缺区服与国际服反问续查
+    CALLS.clear()
+    out_rf_miss = run_ba("刷新好友码 p6xq9v2", umo="umo-rf-1")
+    check("刷新好友码无区服：0 上游调用并反问", len(CALLS) == 0 and "刷新好友码" in out_rf_miss[0])
+    ev_rf_b = asyncio.run(H.run_fuzzy(inst, "B服", umo="umo-rf-1", is_group=True, wake=False))
+    check("刷新好友码回复 B服 续查 refresh_friend server=2",
+          ev_rf_b.is_stopped() is True and ("refresh_friend", "p6xq9v2", 2) in CALLS
+          and "已强制刷新" in (ev_rf_b.results[0] if ev_rf_b.results else ""))
+
+    CALLS.clear()
+    run_ba("刷新好友码 p6xq9v2 国际服", umo="umo-rf-2")
+    check("刷新好友码国际服：0 上游调用", len(CALLS), 0)
+    ev_rf_kr = asyncio.run(H.run_fuzzy(inst, "韩服", umo="umo-rf-2", is_group=True, wake=False))
+    check("刷新好友码国际服回复 韩服 续查 refresh_friend server=7",
+          ev_rf_kr.is_stopped() is True and ("refresh_friend", "p6xq9v2", 7) in CALLS
+          and "已强制刷新" in (ev_rf_kr.results[0] if ev_rf_kr.results else ""))
+
+    # (4) /ba 借 若藻 国际服 总力战 -> 0 上游调用反问 5 子服 -> 回复 北美服 续查 server=9
+    CALLS.clear()
+    out_as_intl = run_ba("借 若藻 国际服 总力战", umo="umo-as-intl1")
+    check("借若藻国际服总力战：0 上游调用并反问 5 子服",
+          len(CALLS) == 0 and "1. 全球服" in out_as_intl[0] and "5. 北美服" in out_as_intl[0]
+          and (inst._pending_assist_get("umo-as-intl1") or {}).get("awaiting") == "server")
+    ev_as_na = asyncio.run(H.run_fuzzy(inst, "北美服", umo="umo-as-intl1", is_group=True, wake=False))
+    check("借若藻国际服总力战回复 北美服 续查 server=9, assistType=2",
+          ev_as_na.is_stopped() is True and len(CALLS) == 1
+          and CALLS[-1][0] == "assist" and CALLS[-1][1] == 9 and CALLS[-1][10] == 2)
+
+    # (5) /ba 借 若藻 国际服（缺玩法 + 歧义区服）-> 先反问 5 子服 -> 回 2 衔接追问 5 玩法（仍 0 调用）-> 回 1 出助战
+    CALLS.clear()
+    run_ba("借 若藻 国际服", umo="umo-as-chain")
+    check("借若藻国际服（缺玩法）第一步 0 调用", len(CALLS), 0)
+    ev_ch1 = asyncio.run(H.run_fuzzy(inst, "2", umo="umo-as-chain", is_group=True, wake=False))
+    check("借若藻国际服回 2 衔接追问 5 玩法且仍 0 调用",
+          len(CALLS) == 0 and ev_ch1.is_stopped() is True and "你要借哪种玩法的「若藻」助战" in ev_ch1.results[0]
+          and (inst._pending_assist_get("umo-as-chain") or {}).get("server") == 6)
+    ev_ch2 = asyncio.run(H.run_fuzzy(inst, "1", umo="umo-as-chain", is_group=True, wake=False))
+    check("借若藻衔接回 1 续查 server=6, assistType=2",
+          ev_ch2.is_stopped() is True and len(CALLS) == 1
+          and CALLS[-1][0] == "assist" and CALLS[-1][1] == 6 and CALLS[-1][10] == 2)
+
+    # ask_type_if_missing=False 时回复国际子服直接出助战
+    inst.config = {"assist": {"ask_type_if_missing": False}}
+    CALLS.clear()
+    run_ba("借 若藻 国际服", umo="umo-as-noask-intl")
+    check("关闭玩法追问但区服为国际服仍 0 调用反问子服", len(CALLS), 0)
+    ev_na_i = asyncio.run(H.run_fuzzy(inst, "韩服", umo="umo-as-noask-intl", is_group=True, wake=False))
+    check("关闭玩法追问回复韩服直接出 server=7 总力战助战",
+          ev_na_i.is_stopped() is True and len(CALLS) == 1
+          and CALLS[-1][0] == "assist" and CALLS[-1][1] == 7 and CALLS[-1][10] == 2)
+    inst.config = {}
+
+    # (6) 全部精确区服写法（含 国际服 港澳台）零反问直接 1 枪查询
+    for exact_srv, want_sid in (
+        ("全球服", 5), ("港澳台", 6), ("韩服", 7), ("亚服", 8),
+        ("北美服", 9), ("日服", 3), ("国服", 1), ("B服", 2), ("国际服 港澳台", 6),
+    ):
+        CALLS.clear()
+        out_ex = run_ba(f"查玩家 p6xq9v2 {exact_srv}", umo=f"umo-ex-{want_sid}")
+        check(f"查玩家精确区服 {exact_srv!r} 零反问 1 枪查 server={want_sid}",
+              CALLS == [("player_detail", "p6xq9v2", want_sid)] and "玩家「玩家丙」" in out_ex[0])
+
     out = run_ba("攻略 国服 大决战 大蛇")
     check("攻略标题", "B 站「国服 大决战 大蛇」相关视频：" in out[0])
     check("攻略链接", "https://www.bilibili.com/video/BV1" in out[0])
@@ -1098,18 +1285,69 @@ try:
     check("助战工具透传类型24与默认好友45", CALLS[-1][9] == 45 and CALLS[-1][10] == 24)
     check("助战工具带 rendered", "无限制决战助战" in res.get("rendered", ""))
 
+    # 助战工具歧义国际服 / 未知区服 -> 0 上游请求强制反问
+    for amb_as in ("国际服", "国际", "国际服(全球)", "海外服", "外服"):
+        CALLS.clear()
+        as_amb = json.loads(asyncio.run(H.call_tool(assist_tool, "x", student="若藻", server=amb_as, assist_type="总力战")))
+        check(f"query_ba_assist({amb_as!r}) 0 上游调用并返回 need_clarification+stop_retry",
+              len(CALLS) == 0 and as_amb.get("ok") is False
+              and as_amb.get("need_clarification") is True and as_amb.get("stop_retry") is True
+              and len(as_amb.get("choices") or []) == 5)
+    CALLS.clear()
+    as_unk = json.loads(asyncio.run(H.call_tool(assist_tool, "x", student="若藻", server="火星服", assist_type="总力战")))
+    check("query_ba_assist 无法识别区服 0 调用返回 need_clarification+stop_retry",
+          len(CALLS) == 0 and as_unk.get("ok") is False
+          and as_unk.get("need_clarification") is True and as_unk.get("stop_retry") is True)
+    CALLS.clear()
+    as_exact_tw = json.loads(asyncio.run(H.call_tool(assist_tool, "x", student="若藻", server="国际服 港澳台", assist_type="总力战")))
+    check("query_ba_assist('国际服 港澳台') 零反问直查 server=6",
+          as_exact_tw.get("ok") is True and len(CALLS) == 1 and CALLS[-1][1] == 6)
+
     ta_tool = next(t for t in bound if t.name == "query_ba_total_assault")
     ta_res = json.loads(asyncio.run(H.call_tool(ta_tool, "x", server="国服")))
     check("总力战工具 ok 且带 rendered", ta_res.get("ok") is True and "格武拉" in ta_res.get("rendered", ""))
+
+    # 玩家工具：server 默认为空串；缺失 / 歧义国际服 / 未知区服 -> 0 上游请求强制反问
+    check("query_ba_player server 默认值为空串",
+          inspect.signature(main.BAWikiPlugin.query_ba_player).parameters["server"].default, "")
+    CALLS.clear()
+    pl_empty_srv = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2", server="")))
+    check("query_ba_player(server='') 0 调用反问 7 服",
+          len(CALLS) == 0 and pl_empty_srv.get("ok") is False
+          and pl_empty_srv.get("need_clarification") is True and pl_empty_srv.get("stop_retry") is True
+          and len(pl_empty_srv.get("choices") or []) == 7
+          and "p6xq9v2" in (pl_empty_srv.get("ask_user") or ""))
+    CALLS.clear()
+    pl_omit_srv = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2")))
+    check("query_ba_player(省略 server) 0 调用反问 7 服",
+          len(CALLS) == 0 and pl_omit_srv.get("need_clarification") is True and pl_omit_srv.get("stop_retry") is True)
+    for amb_ps in ("国际服", "国际", "国际服(全球)", "海外服", "外服"):
+        CALLS.clear()
+        pl_amb = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2", server=amb_ps)))
+        check(f"query_ba_player(server={amb_ps!r}) 0 调用反问 5 国际子服",
+              len(CALLS) == 0 and pl_amb.get("ok") is False
+              and pl_amb.get("need_clarification") is True and pl_amb.get("stop_retry") is True
+              and len(pl_amb.get("choices") or []) == 5
+              and "港澳台" in (pl_amb.get("ask_user") or "") and "北美服" in (pl_amb.get("ask_user") or ""))
+    CALLS.clear()
+    pl_unk = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2", server="火星服")))
+    check("query_ba_player(未知区服) 0 调用反问不回退 server=1",
+          len(CALLS) == 0 and pl_unk.get("ok") is False
+          and pl_unk.get("need_clarification") is True and pl_unk.get("stop_retry") is True)
 
     CALLS.clear()
     pl_find = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2", server="国服", refresh=False)))
     check("玩家工具默认走 player_detail 不再调 player_rank",
           pl_find.get("ok") is True and ("player_detail", "p6xq9v2", 1) in CALLS
           and not any(c[0] == "player_rank" for c in CALLS))
-    check("玩家工具 docstring 明确禁止盲目轮询全服",
+    check("玩家工具 docstring 明确禁止盲目轮询全服与猜测区服",
           "严禁" in (main.BAWikiPlugin.query_ba_player.__doc__ or "")
-          and "合并" in (main.BAWikiPlugin.query_ba_player.__doc__ or ""))
+          and "合并" in (main.BAWikiPlugin.query_ba_player.__doc__ or "")
+          and "反问" in (main.BAWikiPlugin.query_ba_player.__doc__ or ""))
+    CALLS.clear()
+    pl_combo = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="p6xq9v2", server="国际服 港澳台")))
+    check("query_ba_player('国际服 港澳台') 零反问直查 server=6",
+          pl_combo.get("ok") is True and CALLS == [("player_detail", "p6xq9v2", 6)])
 
     pl_res = json.loads(asyncio.run(H.call_tool(player_tool, "x", friend_code="alhu4mb", server="B服", refresh=True)))
     check("玩家工具 refresh=True 成功", pl_res.get("ok") is True and pl_res.get("refreshed") is True)
@@ -1352,6 +1590,11 @@ try:
         ("p6xq9v2 查练度", "查玩家 p6xq9v2", False, True),
         ("查一下 p6xq9v2 练度", "查玩家 p6xq9v2", False, True),
         ("B服 p6xq9v2 练度", "查玩家 p6xq9v2 B服", False, True),
+        ("全球服 p6xq9v2 练度", "查玩家 p6xq9v2 全球服", False, True),
+        ("国际服 p6xq9v2 练度", "查玩家 p6xq9v2 国际服", False, True),
+        ("海外服 p6xq9v2 练度", "查玩家 p6xq9v2 国际服", False, True),
+        ("国际服 港澳台 p6xq9v2 练度", "查玩家 p6xq9v2 港澳台", False, True),
+        ("借若藻 海外服 总力战", "借 若藻 海外服 总力战", False, True),
         ("查好友码p6xq9v2", "查玩家 p6xq9v2", False, True),
         ("刷新 p6xq9v2", "刷新好友码 p6xq9v2", False, True),
         ("CH0252面板", "面板 CH0252", False, True),
@@ -2174,6 +2417,7 @@ try:
     bili_mod._CACHE["mon_bili_k"] = (time.time(), [{"title": "x"}])
     p_inst._state_set("umo-mon-1", {"sid": 10033, "page": 1, "total_pages": 2})
     p_inst._pending_assist_set("umo-mon-2", {"sid": 10033, "name": "若藻", "server": 1, "filters": {}})
+    p_inst._pending_player_set("umo-mon-3", {"code": "p6xq9v2", "refresh": False, "kind": "intl", "choices": arona_mod.INTL_SERVER_CHOICES})
     os.makedirs(card_mod.assets_dir(panel_dir), exist_ok=True)
     with open(os.path.join(card_mod.assets_dir(panel_dir), "dummy_icon.png"), "wb") as _af:
         _af.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4096)
@@ -2221,11 +2465,14 @@ try:
           and cc_q["cleared_entries"] >= 3
           and arona_mod.cache_stats()["total_entries"] == 0
           and bili_mod.cache_stats()["entries"] == 0
-          and p_inst.session_cache_stats()["total"] == 2)
+          and p_inst.session_cache_stats()["total"] == 3
+          and p_inst.session_cache_stats()["pending_players"] == 1)
 
     cc_s = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "sessions"}))
-    check("POST panel/cache/clear(sessions) 清空翻页与追问会话",
-          cc_s.get("ok") is True and cc_s["cleared_entries"] == 2 and p_inst.session_cache_stats()["total"] == 0)
+    check("POST panel/cache/clear(sessions) 清空翻页与追问会话（含 _pending_player）",
+          cc_s.get("ok") is True and cc_s["cleared_entries"] == 3
+          and p_inst.session_cache_stats()["total"] == 0
+          and p_inst._pending_player_get("umo-mon-3") is None)
 
     cc_m = asyncio.run(H.call_web_api(ctx_ok, "POST", "panel/cache/clear", body={"target": "memory"}))
     check("POST panel/cache/clear(memory) 内存总条目真实归零",

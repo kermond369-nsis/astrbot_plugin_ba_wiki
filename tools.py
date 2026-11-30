@@ -40,8 +40,11 @@ TOOL_NAMES = (
 )
 
 
+_VALID_EXACT_SERVER_IDS: frozenset[int] = frozenset({1, 2, 3, 5, 6, 7, 8, 9})
+
+
 def _resolve_server_id(server: str, default: int = 1) -> int:
-    """将区服名或别名（国服/官服/B服/日服/国际服/全球/台服等）转为 arona server id。"""
+    """将区服名或别名（国服/官服/B服/日服/全球/港澳台/韩服/亚服/北美等）转为 arona server id。"""
     raw = str(server or "").strip()
     if not raw:
         return default
@@ -52,6 +55,33 @@ def _resolve_server_id(server: str, default: int = 1) -> int:
         return sid
     name_map = {v: k for k, v in arona.SERVER_NAME.items()}
     return name_map.get(raw, default)
+
+
+def _parse_strict_server_param(server: str) -> tuple[int | None, str]:
+    """严格解析工具的 server 参数，返回 `(server_id, status)`。
+
+    status:
+      - `"ok"`: 精确区服，server_id in {1,2,3,5,6,7,8,9}
+      - `"missing"`: 空字符串
+      - `"ambiguous_intl"`: 歧义国际服统称（如 国际服/国际/国际服(全球)/海外服/外服/4）
+      - `"unknown"`: 无法识别的非空区服字符串
+    """
+    raw = str(server or "").strip()
+    if not raw:
+        return None, "missing"
+    if raw.isdigit():
+        num = int(raw)
+        if num in _VALID_EXACT_SERVER_IDS:
+            return num, "ok"
+        if num == 4:
+            return None, "ambiguous_intl"
+        return None, "unknown"
+    intent = arona.parse_server_intent(raw)
+    if intent["ambiguous"]:
+        return None, "ambiguous_intl"
+    if intent["server_id"] is not None:
+        return int(intent["server_id"]), "ok"
+    return None, "unknown"
 
 
 def build_skill_payload(data_dir: str, keyword: str, skill: str = "", level: int | None = None) -> dict:
@@ -491,27 +521,30 @@ class BAToolsMixin:
         self,
         event: AstrMessageEvent,
         friend_code: str = "",
-        server: str = "国服",
+        server: str = "",
         refresh: bool = False,
     ) -> str:
-        """按好友码和区服查询（或强制刷新）玩家在《蔚蓝档案》的档案、助战练度与主线进度（主调 `/api/friends/find`，首次查询会自动收录新码）。
+        """按好友码和精确区服查询（或强制刷新）玩家在《蔚蓝档案》的档案、助战练度与主线进度（主调 `/api/friends/find`，首次查询会自动收录新码）。
 
         **重要规则（必读）：**
         1. 只支持好友码（字母数字串，如 7 位 `p6xq9v2` / `abcd123`，不是纯数字 QQ 号），不支持昵称查询；
-        2. **国服（官服与 B服）在什亭之匣底层自动合并查询，并在返回结果中标明真实归属（国服/官服 或 B服）**，绝不需要分别查国服和 B服；
-        3. **严禁轮询或并行枚举全部区服！** 若查询返回 `ok=False` 或 `stop_retry=True`（尤其是 `quota_exhausted=True`），必须立刻停止调用本工具，直接向用户说明原因并请对方核对好友码与区服，严禁反复重试耗尽令牌额度。
+        2. **严禁在用户未指定区服或仅说『国际服』时自行猜测或回退默认区服，必须反问用户确认具体区服后再调用！**
+           每日查询额度有限：国际服分为 全球服 / 港澳台 / 韩服 / 亚服 / 北美服 5 个独立服务器，不可默认回退全球服或国服；
+           若返回 `need_clarification=True` 与 `ask_user`，必须原样向用户确认区服后再调用；
+        3. **国服（官服与 B服）在什亭之匣底层自动合并查询，并在返回结果中标明真实归属（国服/官服 或 B服）**，绝不需要分别查国服和 B服；
+        4. **严禁轮询或并行枚举全部区服！** 若查询返回 `ok=False` 或 `stop_retry=True`（尤其是 `quota_exhausted=True`），必须立刻停止调用本工具，直接向用户说明原因并请对方核对好友码与区服，严禁反复重试耗尽令牌额度。
 
         当用户用昵称问「查一下『星落城心』的练度」时：不要猜测、不要编造，直接反问好友码与区服。用户明确要求「刷新好友码」时传 `refresh=True`。
 
         Args:
             friend_code(string): 好友码，字母数字串（如 7 位 `p6xq9v2` / `abcd123`）。为空时本工具会提示缺少参数。
-            server(string): 区服（默认国服，国服与 B服自动合并识别），可选 国服 / 官服 / B服 / 日服 / 国际服(全球) / 港澳台 / 韩服 / 亚服 / 北美服。
+            server(string): 必填精确区服（无默认值！切勿留空或填「国际服」）。可选：国服 / 官服 / B服 / 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服（国服与 B服底层自动合并识别）。
             refresh(bool): 是否强制向什亭之匣刷新该好友码的最新数据，默认 False。
 
         Returns:
             JSON。`profile` 是玩家资料摘要，`assists` 是挂出的助战学生与练度列表，`server` 是真实区服，
             `rendered` 是可直接展示的格式化文本，`attribution` 是必须一起给出的数据来源。
-            若返回 `stop_retry=True`，请立即停止重试并直接回复用户。
+            若返回 `need_clarification=True` 或 `stop_retry=True`，请立即停止重试并直接回复/反问用户。
         """
         code = str(friend_code or "").strip()
         if not code:
@@ -521,8 +554,50 @@ class BAToolsMixin:
                 "reason": "没有提供好友码",
                 "ask_user": "能给我他的好友码和所在区服吗？这个查询只认好友码（字母数字串，如 abcd123），昵称查不到。",
             }, ensure_ascii=False)
+
+        raw_srv = str(server or "").strip()
+        sid, status = _parse_strict_server_param(raw_srv)
+        if status == "missing":
+            return json.dumps({
+                "ok": False,
+                "need_clarification": True,
+                "stop_retry": True,
+                "reason": "未指定服务器",
+                "choices": [label for _sid, label in arona.PLAYER_SERVER_CHOICES],
+                "ask_user": (
+                    f"请问好友码 {code} 属于哪个服务器？请明确告知："
+                    "国服（含官服/B服）/ 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服"
+                    "（每日查询额度有限，确认服务器后再查）。"
+                ),
+            }, ensure_ascii=False)
+        if status == "ambiguous_intl":
+            return json.dumps({
+                "ok": False,
+                "need_clarification": True,
+                "stop_retry": True,
+                "reason": "国际服存在多个独立服务器",
+                "choices": [label for _sid, label in arona.INTL_SERVER_CHOICES],
+                "ask_user": (
+                    "国际服分为多个独立服务器，请问具体是哪一个？请明确告知："
+                    "全球服 / 港澳台 / 韩服 / 亚服 / 北美服"
+                    "（每日查询额度有限，确认子服后再查）。"
+                ),
+            }, ensure_ascii=False)
+        if status != "ok" or sid is None:
+            return json.dumps({
+                "ok": False,
+                "need_clarification": True,
+                "stop_retry": True,
+                "reason": f"无法识别的服务器：{raw_srv}",
+                "choices": [label for _sid, label in arona.PLAYER_SERVER_CHOICES],
+                "ask_user": (
+                    f"无法识别服务器「{raw_srv}」，请问好友码 {code} 属于哪个服务器？请明确告知："
+                    "国服（含官服/B服）/ 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服"
+                    "（每日查询额度有限，确认服务器后再查）。"
+                ),
+            }, ensure_ascii=False)
+
         await self._ensure_ready()
-        sid = _resolve_server_id(server, default=1)
         if refresh:
             res = await self._refresh_friend(code, sid)
         else:
@@ -543,7 +618,7 @@ class BAToolsMixin:
         else:
             err_out.setdefault(
                 "hint",
-                "请勿轮询其他区服重试！国服与 B服已自动合并查询；请直接请用户核对好友码与所属区服（如日服/国际服等）。",
+                "请勿轮询其他区服重试！国服与 B服已自动合并查询；请直接请用户核对好友码与所属区服（如日服/全球服/港澳台/韩服/亚服/北美服等）。",
             )
         return json.dumps(err_out, ensure_ascii=False)
 
@@ -564,6 +639,8 @@ class BAToolsMixin:
         """查「谁把这个学生挂在助战位」，返回好友码，可按玩法类型、练度下限与好友数上限筛选。
 
         当用户问「谁挂了若藻可以借」「借个 XX」「有没有大佬挂 XX 助战」时调用。
+        **重要（区服与国际服子服）**：国际服分为 全球服 / 港澳台 / 韩服 / 亚服 / 北美服 5 个独立服务器，
+        若用户只提「国际服」「海外服」而未指明具体子服，严禁猜测回退为全球服或国服，必须先反问用户确认具体子服后再调用。
         **重要（玩法类型）**：不同玩法的助战栏位互不通用（总力战含大决战 / 战术考试 / 无限制决战即制约解除 / 占领战 / 全部）。
         若用户未说明借哪种玩法，且配置开启了追问，本工具会返回 `need_clarification=True` 与 `ask_user`，
         请先向用户确认要借哪种玩法，拿到答复后带上 `assist_type` 再调用本工具。
@@ -577,7 +654,7 @@ class BAToolsMixin:
 
         Args:
             student(string): 学生名，任意区服叫法/绰号/形态都行（「泳装星野」也能认）。
-            server(string): 8 个区服之一：官服(国服) / B服 / 日服 / 全球服(国际服) / 港澳台 / 韩服 / 亚服 / 北美服。默认国服。
+            server(string): 8 个精确区服之一：官服(国服) / B服 / 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服。默认国服；若用户仅说「国际服」切勿擅自选全球服，必须先反问具体子服。
             assist_type(string): 助战玩法类型，可选：总力战 / 大决战 / 战术考试 / 无限制决战 / 制约解除 / 占领战 / 全部。留空时若开启追问会先让用户选择。
             limit(int): 返回几名玩家，默认 5，最多 10。
             min_star(int): 最低星级，0 表示不限。
@@ -590,6 +667,37 @@ class BAToolsMixin:
             JSON。players[] 含 nickname、friend_code、friend_count、comment 与该学生的星级/专武/技能/echelon_label；
             assist_type_label 与 filters 回显生效的筛选条件；展示时带上 attribution 来源。
         """
+        raw_srv = str(server or "").strip()
+        if not raw_srv:
+            srv = 1
+        else:
+            parsed_srv, srv_status = _parse_strict_server_param(raw_srv)
+            if srv_status == "ambiguous_intl":
+                return json.dumps({
+                    "ok": False,
+                    "need_clarification": True,
+                    "stop_retry": True,
+                    "reason": "国际服存在多个独立服务器",
+                    "choices": [label for _sid, label in arona.INTL_SERVER_CHOICES],
+                    "ask_user": (
+                        "国际服分为多个独立服务器，请问要查哪一个的助战？请告知："
+                        "全球服 / 港澳台 / 韩服 / 亚服 / 北美服。"
+                    ),
+                }, ensure_ascii=False)
+            if srv_status != "ok" or parsed_srv is None:
+                return json.dumps({
+                    "ok": False,
+                    "need_clarification": True,
+                    "stop_retry": True,
+                    "reason": f"无法识别的服务器：{raw_srv}",
+                    "choices": ["国服（官服）", "B服", "日服", "全球服", "港澳台", "韩服", "亚服", "北美服"],
+                    "ask_user": (
+                        f"无法识别服务器「{raw_srv}」，请问要查哪个服务器的助战？请告知："
+                        "国服（官服）/ B服 / 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服。"
+                    ),
+                }, ensure_ascii=False)
+            srv = int(parsed_srv)
+
         await self._ensure_ready()
         stu, err = await self._resolve_student(student)
         if err:
@@ -597,8 +705,6 @@ class BAToolsMixin:
 
         sid = int(stu["id"])
         name = stu["name"]
-        _rest, srv_id = arona.extract_server(server or "")
-        srv = srv_id or 1
         n = max(1, min(int(limit or 5), 10))
         if int(max_friend_count) < 0:
             eff_mf = self._default_max_friends() if hasattr(self, "_default_max_friends") else 45

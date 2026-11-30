@@ -42,7 +42,8 @@ except Exception:                       # noqa: BLE001
 
 PLUGIN_NAME = "astrbot_plugin_ba_wiki"
 ASSIST_STATE_TTL = 600     # 翻页会话状态保留 10 分钟
-PENDING_ASSIST_TTL = 180   # 助战玩法追问待确认状态保留 3 分钟
+PENDING_ASSIST_TTL = 180   # 助战追问待确认状态保留 3 分钟
+PENDING_PLAYER_TTL = 180   # 玩家好友码区服反问待确认状态保留 3 分钟
 
 ALIAS_TEMPLATE = {
     "_说明": "别名表：键是群里的叫法，值是官方名（任意语言）/ 角色 ID / 显示名，例如 \"藻哥\": \"若藻\"。也可在独立设置面板「别名表管理」中实时编辑生效。",
@@ -213,7 +214,8 @@ class BAWikiPlugin(tools_layer.BAToolsMixin, Star):
         self._review_checked_at = 0.0
         self._kivo_checked_at = 0.0
         self._assist_state: dict[str, dict] = {}   # 会话 UMO -> 翻页状态
-        self._pending_assist: dict[str, dict] = {}  # 会话 UMO -> 助战玩法待确认状态
+        self._pending_assist: dict[str, dict] = {}  # 会话 UMO -> 助战区服/玩法待确认状态
+        self._pending_player: dict[str, dict] = {}  # 会话 UMO -> 好友码区服待确认状态
         self._ensure_alias_template()
         self._register_panel_apis()
 
@@ -288,7 +290,7 @@ class BAWikiPlugin(tools_layer.BAToolsMixin, Star):
             return None
         return st
 
-    # ------------------------------------------------------------ 助战玩法追问状态
+    # ------------------------------------------------------------ 助战与好友码反问追问状态
     def _pending_assist_set(self, key: str, st: dict) -> None:
         now = time.time()
         self._pending_assist[key] = {**st, "ts": now}
@@ -310,33 +312,61 @@ class BAWikiPlugin(tools_layer.BAToolsMixin, Star):
             return None
         return st
 
+    def _pending_player_set(self, key: str, st: dict) -> None:
+        now = time.time()
+        self._pending_player[key] = {**st, "ts": now}
+        for k in [k for k, v in self._pending_player.items() if now - v.get("ts", 0) > PENDING_PLAYER_TTL]:
+            self._pending_player.pop(k, None)
+
+    def _pending_player_get(self, key: str) -> dict | None:
+        st = self._pending_player.get(key)
+        if not st:
+            return None
+        if time.time() - st.get("ts", 0) > PENDING_PLAYER_TTL:
+            self._pending_player.pop(key, None)
+            return None
+        return st
+
+    def _pending_player_pop(self, key: str) -> dict | None:
+        st = self._pending_player.pop(key, None)
+        if not st or time.time() - st.get("ts", 0) > PENDING_PLAYER_TTL:
+            return None
+        return st
+
     def session_cache_stats(self) -> dict:
-        """返回当前活跃的翻页与助战追问会话统计（统计前自动剔除过期项）。"""
+        """返回当前活跃的翻页与反问追问会话统计（统计前自动剔除过期项）。"""
         now = time.time()
         for k in [k for k, v in list(self._assist_state.items()) if now - v.get("ts", 0) > ASSIST_STATE_TTL]:
             self._assist_state.pop(k, None)
         for k in [k for k, v in list(self._pending_assist.items()) if now - v.get("ts", 0) > PENDING_ASSIST_TTL]:
             self._pending_assist.pop(k, None)
+        for k in [k for k, v in list(self._pending_player.items()) if now - v.get("ts", 0) > PENDING_PLAYER_TTL]:
+            self._pending_player.pop(k, None)
         assist_n = len(self._assist_state)
         pending_n = len(self._pending_assist)
+        pending_player_n = len(self._pending_player)
         return {
             "assist_sessions": assist_n,
             "assist_ttl_s": int(ASSIST_STATE_TTL),
             "pending_assists": pending_n,
+            "pending_players": pending_player_n,
             "pending_ttl_s": int(PENDING_ASSIST_TTL),
-            "total": assist_n + pending_n,
+            "total": assist_n + pending_n + pending_player_n,
         }
 
     def clear_session_caches(self) -> dict:
-        """清空所有内存中的翻页与助战追问会话状态。"""
+        """清空所有内存中的翻页与反问追问会话状态。"""
         assist_n = len(self._assist_state)
         pending_n = len(self._pending_assist)
+        pending_player_n = len(self._pending_player)
         self._assist_state.clear()
         self._pending_assist.clear()
+        self._pending_player.clear()
         return {
             "assist_cleared": assist_n,
             "pending_cleared": pending_n,
-            "total_cleared": assist_n + pending_n,
+            "pending_player_cleared": pending_player_n,
+            "total_cleared": assist_n + pending_n + pending_player_n,
         }
 
     # ------------------------------------------------------------ 别名表
@@ -681,7 +711,7 @@ class BAWikiPlugin(tools_layer.BAToolsMixin, Star):
         target_labels = {
             "memory": "全部进程内存缓存",
             "query": "Arona / B站查询缓存",
-            "sessions": "活跃翻页与助战追问会话",
+            "sessions": "活跃翻页与追问会话",
             "card_assets": "卡片图标素材缓存 (card_assets/)",
             "review_images": "测评卡本地图片缓存 (review_cards/)",
             "all": "全部内存 + 素材与测评图缓存",
@@ -1458,6 +1488,16 @@ class BAWikiPlugin(tools_layer.BAToolsMixin, Star):
                 return
             if has_cmd_prefix or not self._fuzzy_cfg().get("enable", True):
                 if rest:
+                    umo_cmd = event.unified_msg_origin
+                    pending_hit = commands.match_pending_reply(self, umo_cmd, rest)
+                    if pending_hit is not None:
+                        event._ba_wiki_handled = True
+                        async for result in commands.execute_pending_reply(self, event, pending_hit):
+                            yield result
+                        stop_fn = getattr(event, "stop_event", None)
+                        if callable(stop_fn):
+                            stop_fn()
+                        return
                     event._ba_wiki_handled = True
                     async for result in commands.handle_ba_skill_default(self, event, rest):
                         yield result
@@ -1471,25 +1511,19 @@ class BAWikiPlugin(tools_layer.BAToolsMixin, Star):
         if text[0] in ("/", "!", "！"):
             return
 
-        # 1) 优先承接同会话未过期的「助战玩法类型」追问回复（1~5 或玩法名）
+        # 1) 优先承接同会话未过期的追问回复（好友码区服 1~7 / 国际子服 1~5 / 助战区服与玩法 1~5 / 区服名）
         umo = event.unified_msg_origin
-        if self._pending_assist_get(umo) is not None:
-            chosen_type = commands.parse_assist_type_reply(text)
-            if chosen_type is not None:
-                pending = self._pending_assist_pop(umo)
-                if pending:
-                    event._ba_wiki_handled = True
-                    st = {**pending, "echelon_type": int(chosen_type), "page": 1, "total_pages": 1}
-                    try:
-                        res, new_st = await self._assist_page(st, 1)
-                        self._state_set(umo, new_st)
-                        yield event.plain_result(render.assist_page(res, arona.ASSIST_PAGE_SIZE))
-                    except Exception as exc:  # noqa: BLE001
-                        yield event.plain_result(f"查询失败：{exc}")
-                    stop_fn = getattr(event, "stop_event", None)
-                    if callable(stop_fn):
-                        stop_fn()
-                    return
+        pending_hit = commands.match_pending_reply(self, umo, text)
+        if pending_hit is None and m_ba:
+            pending_hit = commands.match_pending_reply(self, umo, m_ba.group(1).strip())
+        if pending_hit is not None:
+            event._ba_wiki_handled = True
+            async for result in commands.execute_pending_reply(self, event, pending_hit):
+                yield result
+            stop_fn = getattr(event, "stop_event", None)
+            if callable(stop_fn):
+                stop_fn()
+            return
 
         fcfg = self._fuzzy_cfg()
         if not fcfg.get("enable", True):

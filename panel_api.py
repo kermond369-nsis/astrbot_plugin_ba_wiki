@@ -949,13 +949,16 @@ class PanelService:
         else:
             assist_n = len(getattr(self.plugin, "_assist_state", {}) or {})
             pending_n = len(getattr(self.plugin, "_pending_assist", {}) or {})
+            pending_player_n = len(getattr(self.plugin, "_pending_player", {}) or {})
             sess = {
                 "assist_sessions": assist_n,
                 "assist_ttl_s": 600,
                 "pending_assists": pending_n,
+                "pending_players": pending_player_n,
                 "pending_ttl_s": 180,
-                "total": assist_n + pending_n,
+                "total": assist_n + pending_n + pending_player_n,
             }
+        pending_total = int(sess.get("pending_assists") or 0) + int(sess.get("pending_players") or 0)
 
         rows: list[dict[str, Any]] = [
             {
@@ -1037,7 +1040,7 @@ class PanelService:
             },
             {
                 "key": "sessions",
-                "label": "活跃翻页与助战追问会话",
+                "label": "活跃翻页与追问会话",
                 "entries": int(sess["total"]),
                 "max": None,
                 "ttl_s": int(sess["assist_ttl_s"]),
@@ -1045,7 +1048,7 @@ class PanelService:
                 "clear_target": "sessions",
                 "note": (
                     f"翻页会话 {sess['assist_sessions']}（10m）/ "
-                    f"待确认追问 {sess['pending_assists']}（3m）"
+                    f"待确认追问 {pending_total}（3m）"
                 ),
             },
         ]

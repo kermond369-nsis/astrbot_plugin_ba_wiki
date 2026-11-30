@@ -247,7 +247,7 @@ def assist_usage() -> str:
         "    /ba 借 泳装星野 全球服 无限制决战 5星 Lv90 专3 EX5 好友<=40\n"
         "    /ba 借 若藻 全部 好友不限\n"
         "玩法类型：总力战（含大决战）/ 战术考试 / 无限制决战（制约解除）/ 占领战 / 全部\n"
-        "8 个区服：官服(国服) / B服 / 日服 / 全球服(国际服) / 港澳台 / 韩服 / 亚服 / 北美服\n"
+        "8 个精确区服：官服(国服) / B服 / 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服（写「国际服」将自动反问具体子服）\n"
         "翻页：/ba 下页  /  /ba 上页"
     )
 
@@ -261,6 +261,26 @@ def assist_ask_type(student_name: str) -> str:
         "4. 占领战\n"
         "5. 全部"
     )
+
+
+def assist_ask_server(
+    student_name: str,
+    choices: tuple[tuple[int, str], ...] | list | None = None,
+) -> str:
+    opts = tuple(choices) if choices else (
+        (5, "全球服"),
+        (6, "港澳台"),
+        (7, "韩服"),
+        (8, "亚服"),
+        (9, "北美服"),
+    )
+    lines = [
+        f"国际服分为多个独立服务器，请问要查哪个子服的「{student_name}」助战？直接回复编号或区服名即可（每日查询额度有限，确认后再查）：",
+    ]
+    for i, (_sid, label) in enumerate(opts, start=1):
+        lines.append(f"{i}. {label}")
+    lines.append("（也可发 /ba <编号或区服名>，如 2 / 港澳台 / 北美服 / 韩服）")
+    return "\n".join(lines)
 
 
 def guide_usage() -> str:
@@ -487,18 +507,60 @@ def total_assault_summary(result: dict, name_of: Callable[[object], str]) -> str
 # ------------------------------------------------------------------ 玩家查询 / 刷新好友码
 def player_usage() -> str:
     return (
-        "用法：/ba 查玩家 <好友码> [区服]\n"
-        "例：/ba 查玩家 abcd123   /ba 查玩家 p6xq9v2 B服\n"
-        "好友码为字母数字串（如 7 位 abcd123），不支持昵称查询；默认国服（官服与 B服自动合并识别）。"
+        "用法：/ba 查玩家 <好友码> <区服>\n"
+        "例：/ba 查玩家 abcd123 国服   /ba 查玩家 p6xq9v2 B服   /ba 查玩家 abcd123 港澳台\n"
+        "支持区服：国服（自动涵盖官服/B服）/ 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服\n"
+        "好友码为字母数字串（如 7 位 abcd123），不支持昵称查询；未写区服或仅写「国际服」将先反问确认以节省每日额度。"
     )
 
 
 def refresh_usage() -> str:
     return (
-        "用法：/ba 刷新好友码 <好友码> [区服]\n"
-        "例：/ba 刷新好友码 abcd123   /ba 刷新好友码 p6xq9v2 B服\n"
-        "强制向什亭之匣刷新该好友码的最新档案与助战位（官服与 B服自动合并识别）。"
+        "用法：/ba 刷新好友码 <好友码> <区服>\n"
+        "例：/ba 刷新好友码 abcd123 国服   /ba 刷新好友码 p6xq9v2 B服\n"
+        "支持区服：国服（自动涵盖官服/B服）/ 日服 / 全球服 / 港澳台 / 韩服 / 亚服 / 北美服\n"
+        "强制向什亭之匣刷新该好友码的最新档案与助战位；未写区服或仅写「国际服」将先反问确认以节省每日额度。"
     )
+
+
+def player_ask_server(
+    code: str,
+    kind: str = "missing",
+    choices: tuple[tuple[int, str], ...] | list | None = None,
+    *,
+    refresh: bool = False,
+) -> str:
+    act = "刷新好友码" if refresh else "查询好友码"
+    if kind == "intl":
+        opts = tuple(choices) if choices else (
+            (5, "全球服"),
+            (6, "港澳台"),
+            (7, "韩服"),
+            (8, "亚服"),
+            (9, "北美服"),
+        )
+        lines = [
+            f"国际服分为多个独立服务器，请问要{act} {code} 的哪一个子服？直接回复编号或区服名即可（每日查询额度有限，确认后再查）：",
+        ]
+        hint = "（也可发 /ba <编号或区服名>，如 2 / 港澳台 / 北美服 / 韩服）"
+    else:
+        opts = tuple(choices) if choices else (
+            (1, "国服（官服/B服）"),
+            (3, "日服"),
+            (5, "全球服"),
+            (6, "港澳台"),
+            (7, "韩服"),
+            (8, "亚服"),
+            (9, "北美服"),
+        )
+        lines = [
+            f"请问要{act} {code} 属于哪个服务器？直接回复编号或区服名即可（国服自动涵盖官服/B服；每日查询额度有限，确认后再查）：",
+        ]
+        hint = "（也可发 /ba <编号或区服名>，如 1 / B服 / 港澳台 / 北美服）"
+    for i, (_sid, label) in enumerate(opts, start=1):
+        lines.append(f"{i}. {label}")
+    lines.append(hint)
+    return "\n".join(lines)
 
 
 def player_detail(
@@ -844,7 +906,7 @@ def cache_clear_usage() -> str:
         "用法：/ba 清缓存 [内存|查询|会话|素材|测评图|全部]\n"
         "  默认（无参数）/ 内存：清理全部进程内热缓存（SchaleDB/kivo/目录/Arona/B站/卡片引擎/会话）\n"
         "  查询：仅清理 Arona 与 B 站查询缓存\n"
-        "  会话：仅清理活跃翻页与助战追问会话\n"
+        "  会话：仅清理活跃翻页与追问会话\n"
         "  素材：清理卡片图标素材磁盘缓存（card_assets/，下次重绘按需重下）\n"
         "  测评图：清理测评卡本地图片缓存（review_cards/，不删索引）\n"
         "  全部：执行上述全部清理（绝不触碰成品卡片库、别名表与任何凭据）"

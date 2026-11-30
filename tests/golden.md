@@ -84,7 +84,8 @@ python tests/selfcheck.py
 
 | 输入 | 期望 |
 |---|---|
-| `/ba 借 若藻 国际服` | 抬头「国际服『若藻』助战」+ `第 1/2 页 · 共 7 人` + 好友码 |
+| `/ba 借 若藻 全球服 总力战` | 抬头「国际服『若藻』总力战助战」+ `第 1/2 页` + 好友码 |
+| `/ba 借 若藻 国际服 总力战` | 0 上游请求，反问 5 个国际子服（全球服 / 港澳台 / 韩服 / 亚服 / 北美服），回复 `北美服` 或 `5` 即续查 `server=9` |
 | `/ba 借 若藻 港澳台 5星` | 抬头「港澳台」+ 共 28 人档 |
 | `/ba 借 若藻 日服` | 共 3 人（数据少是上游就这样） |
 | `/ba 借 若藻`（不写区服） | 默认国服，共 747 人 |
@@ -147,4 +148,18 @@ python tests/selfcheck.py
 | 层 1：`GET /healthz` 与容器日志 | 保留旧字段 `ok`/`version`/`upstream`/`token_loaded`/`shared_key_set`，新增 `strategy`/`token_count`/`healthy_friends`/`healthy_raid`/`slots`，严格零明文 token/QQ/共享密钥泄露 |
 | 层 2：`arona_proxy.json` 三格式与多源热加载 | 100% 兼容旧单源 `{"url","key"}`，支持推荐多源对象 `{"strategy","proxies":[...]}` 与数组 `[{"url","key"},...]`；自动过滤 `enabled:false` 与空 `url`；按 `(mtime_ns, size)` 热加载免重启 AstrBot |
 | 层 2：多外部源按域故障转移与面板脱敏 | 源#0 `friends` `4003` 自动切源#1 且源#0 仍服务 `raid`；源#0 `502`/`503`/超时短冷却切源#1；源#0 `401`/`4005`/`4007` 长隔离绝不探测；`3025` 不重试；`panel/monitor`、`panel/sources/status` 与 `tools/arona_check.sh --status-only` 展示多源池状态且对敏感 `name` 自动脱敏为 `source#N`（`leak_count=0`） |
-| 双层 2×2=4 Key 联合级联 | 2 台 `arona-relay 0.9.1`（各 2 把 Key）+ 插件多源池：正常请求覆盖全部 4 把 Key；前 3 把 `friends` 4003 额度耗尽后单次请求无缝穿透由第 4 把 200 成功，且前 3 把继续正常服务 `raid` 域 |
+| 双层 2×2=4 Key 联合级联 | 2 台 `arona-relay 0.9.1`（各 2 把 Key）+ 插件多源池：正常请求覆盖全部 4 把 Key；前 3 把 `friends` 4003 额度耗尽后单次请求无缝穿透由第 4 把 B2 返回 200，且前 3 把继续正常服务 `raid` 域 |
+
+## M. 区服缺失与国际服歧义反问（省额度零回退）
+
+| 场景 / 输入 | 期望 |
+|---|---|
+| `query_ba_player("p6xq9v2", server="")` / 省略 `server` | 0 上游请求，返回 `ok=False, need_clarification=True, stop_retry=True` 及 7 项标准区服反问 |
+| `query_ba_player("p6xq9v2", server="国际服")` / `"海外服"` / `"国际服(全球)"` | 0 上游请求，返回 `ok=False, need_clarification=True, stop_retry=True` 及 5 个国际子服反问 |
+| `query_ba_player("p6xq9v2", server="火星服")` | 0 上游请求，返回 `need_clarification=True, stop_retry=True`，绝不回退国服 `1` |
+| `query_ba_assist("若藻", server="国际服", assist_type="总力战")` | 0 上游请求，返回 `ok=False, need_clarification=True, stop_retry=True` 及 5 个国际子服反问 |
+| `/ba 查玩家 p6xq9v2`（无区服）→ 回复 `1` / `B服` / `4` / `/ba 港澳台` | 首条 0 上游请求反问 7 项标准服并写入 `_pending_player`；回复编号或区服名立即消费状态续查并 `stop_event()` |
+| `/ba 查玩家 p6xq9v2 国际服` → 回复 `2` / `港澳台` | 首条 0 上游请求反问 5 个国际子服；回复 `2` 或 `港澳台` 立即续查 `server=6` |
+| `/ba 借 若藻 国际服 总力战` → 回复 `北美服` | 首条 0 上游请求反问 5 个国际子服；回复 `北美服` 续查 `server=9, assistType=2` |
+| `/ba 借 若藻 国际服`（无玩法）→ 回复 `2` → 回复 `1` | 首条反问 5 子服 → 回复 `2` 衔接反问 5 玩法（仍 0 上游请求）→ 回复 `1` 续查 `server=6, assistType=2` |
+| 精确写法 `全球服` / `港澳台` / `韩服` / `亚服` / `北美服` / `日服` / `国服` / `B服` / `国际服 港澳台` | 零反问直接 1 枪查询对应精确 `server_id` |

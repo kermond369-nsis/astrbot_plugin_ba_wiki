@@ -51,6 +51,12 @@ _ASSIST_NUM_CHOICES = {
     "5": 4, "⑤": 4, "五": 4,
 }
 
+_SERVER_NUM_CHOICES = {
+    **_ASSIST_NUM_CHOICES,
+    "6": 5, "⑥": 5, "六": 5,
+    "7": 6, "⑦": 6, "七": 6,
+}
+
 
 def parse_assist_type_reply(text: str) -> int | None:
     """解析用户对「借哪种玩法助战」追问的回复：支持 1~5 或玩法名，未命中返回 None。"""
@@ -74,6 +80,184 @@ def parse_assist_type_reply(text: str) -> int | None:
         if not left.strip():
             return int(atype)
     return None
+
+
+def parse_server_reply(
+    text: str,
+    choices: tuple[tuple[int, str], ...] | list | None = None,
+) -> int | None:
+    """解析用户对区服反问菜单的回复：支持 1~N 编号或精确区服名，歧义词或无关文本返回 None。"""
+    clean = re.sub(r"[？?！!。．.~～、,，\s]+$", "", (text or "").strip()).strip()
+    if not clean:
+        return None
+    bare = clean.rstrip(".．、)")
+    opts = tuple(choices) if choices else arona.PLAYER_SERVER_CHOICES
+    if bare in _SERVER_NUM_CHOICES:
+        idx = _SERVER_NUM_CHOICES[bare]
+        if 0 <= idx < len(opts):
+            return int(opts[idx][0])
+        return None
+    intent = arona.parse_server_intent(clean)
+    if intent["ambiguous"] or intent["server_id"] is None:
+        return None
+    left = intent["rest"]
+    for w in ("服务器", "区服", "区", "的", "是", "吧", "啊", "呀", "谢谢", "感谢", "查", "看看", "帮我"):
+        left = left.replace(w, " ")
+    left = re.sub(r"[\(（\)）/／\s]+", "", left)
+    if not left:
+        return int(intent["server_id"])
+    return None
+
+
+def _is_pure_ambiguous_intl(text: str) -> bool:
+    """判断消息是否为纯歧义国际服回复（如在 7 项菜单后仍回「国际服」），便于细化为 5 子服反问。"""
+    clean = re.sub(r"[？?！!。．.~～、,，\s]+$", "", (text or "").strip()).strip()
+    if not clean:
+        return False
+    intent = arona.parse_server_intent(clean)
+    if not intent["ambiguous"]:
+        return False
+    left = intent["rest"]
+    for w in ("服务器", "区服", "区", "的", "是", "吧", "啊", "呀", "谢谢", "感谢"):
+        left = left.replace(w, " ")
+    return not re.sub(r"[\(（\)）/／\s]+", "", left)
+
+
+def match_pending_reply(plugin, umo: str, text: str) -> tuple[str, dict, int] | None:
+    """检查同会话未过期的追问状态（好友码区服 / 助战国际子服 / 助战玩法），按最近写入优先匹配。"""
+    p_player = plugin._pending_player_get(umo) if hasattr(plugin, "_pending_player_get") else None
+    p_assist = plugin._pending_assist_get(umo) if hasattr(plugin, "_pending_assist_get") else None
+    candidates: list[tuple[float, str, dict]] = []
+    if p_player:
+        candidates.append((float(p_player.get("ts") or 0.0), "player", p_player))
+    if p_assist:
+        candidates.append((float(p_assist.get("ts") or 0.0), "assist", p_assist))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    for _ts, which, st in candidates:
+        if which == "player":
+            choices = st.get("choices") or (
+                arona.INTL_SERVER_CHOICES if st.get("kind") == "intl" else arona.PLAYER_SERVER_CHOICES
+            )
+            chosen_srv = parse_server_reply(text, choices)
+            if chosen_srv is not None:
+                popped = plugin._pending_player_pop(umo)
+                if popped:
+                    return ("player_server", popped, int(chosen_srv))
+            if _is_pure_ambiguous_intl(text):
+                updated = {**st, "kind": "intl", "choices": arona.INTL_SERVER_CHOICES}
+                if hasattr(plugin, "_pending_player_set"):
+                    plugin._pending_player_set(umo, updated)
+                return ("player_ask_intl", updated, 0)
+        else:
+            awaiting = st.get("awaiting") or "type"
+            if awaiting == "server":
+                choices = st.get("choices") or arona.INTL_SERVER_CHOICES
+                chosen_srv = parse_server_reply(text, choices)
+                if chosen_srv is not None:
+                    popped = plugin._pending_assist_pop(umo)
+                    if popped:
+                        return ("assist_server", popped, int(chosen_srv))
+                if _is_pure_ambiguous_intl(text):
+                    return ("assist_ask_intl", st, 0)
+            else:
+                chosen_type = parse_assist_type_reply(text)
+                if chosen_type is not None:
+                    popped = plugin._pending_assist_pop(umo)
+                    if popped:
+                        return ("assist_type", popped, int(chosen_type))
+    return None
+
+
+async def execute_pending_reply(plugin, event: AstrMessageEvent, matched: tuple[str, dict, int]):
+    """消费已命中的追问回复并执行续查（或衔接下一级追问）。"""
+    kind, pending, chosen = matched
+    umo = event.unified_msg_origin
+
+    if kind == "player_ask_intl":
+        yield event.plain_result(
+            render.player_ask_server(
+                str(pending.get("code") or ""),
+                kind="intl",
+                choices=pending.get("choices") or arona.INTL_SERVER_CHOICES,
+                refresh=bool(pending.get("refresh")),
+            )
+        )
+        return
+
+    if kind == "assist_ask_intl":
+        yield event.plain_result(
+            render.assist_ask_server(
+                str(pending.get("name") or ""),
+                pending.get("choices") or arona.INTL_SERVER_CHOICES,
+            )
+        )
+        return
+
+    if kind == "player_server":
+        code = str(pending.get("code") or "").strip()
+        want_refresh = bool(pending.get("refresh"))
+        if want_refresh:
+            res = await plugin._refresh_friend(code, int(chosen))
+            if not res.get("ok"):
+                yield event.plain_result(render.raid_failed(res.get("reason")))
+                return
+            yield event.plain_result(render.player_detail(res, plugin._name_of, refreshed=True))
+            return
+        res = await plugin._player_info(code, int(chosen))
+        if not res.get("ok"):
+            yield event.plain_result(render.raid_failed(res.get("reason")))
+            return
+        yield event.plain_result(
+            render.player_detail(res, plugin._name_of, rank_res=res.get("rank_info"))
+        )
+        return
+
+    if kind == "assist_server":
+        atype = pending.get("echelon_type")
+        if atype is None:
+            ask_type = plugin._assist_ask_type() if hasattr(plugin, "_assist_ask_type") else True
+            if ask_type and hasattr(plugin, "_pending_assist_set"):
+                plugin._pending_assist_set(umo, {
+                    "awaiting": "type",
+                    "sid": int(pending["sid"]),
+                    "name": pending["name"],
+                    "server": int(chosen),
+                    "filters": pending.get("filters") or {},
+                })
+                yield event.plain_result(render.assist_ask_type(pending["name"]))
+                return
+            atype = getattr(arona, "DEFAULT_ASSIST_TYPE", 2)
+        st = {
+            "sid": int(pending["sid"]),
+            "name": pending["name"],
+            "server": int(chosen),
+            "echelon_type": int(atype),
+            "filters": pending.get("filters") or {},
+            "page": 1,
+            "total_pages": 1,
+        }
+        try:
+            res, new_st = await plugin._assist_page(st, 1)
+            plugin._state_set(umo, new_st)
+            yield event.plain_result(render.assist_page(res, arona.ASSIST_PAGE_SIZE))
+        except Exception as exc:  # noqa: BLE001
+            yield event.plain_result(f"查询失败：{exc}")
+        return
+
+    if kind == "assist_type":
+        st = {**pending, "echelon_type": int(chosen), "page": 1, "total_pages": 1}
+        st.pop("awaiting", None)
+        st.pop("choices", None)
+        try:
+            res, new_st = await plugin._assist_page(st, 1)
+            plugin._state_set(umo, new_st)
+            yield event.plain_result(render.assist_page(res, arona.ASSIST_PAGE_SIZE))
+        except Exception as exc:  # noqa: BLE001
+            yield event.plain_result(f"查询失败：{exc}")
+        return
 
 
 def parse_assist_query(text: str) -> tuple[str, dict]:
@@ -422,8 +606,8 @@ def parse_compare_query(parts: list[str], data_dir: str = "") -> tuple[str, str,
     return toks[0], " ".join(toks[1:]), opts
 
 
-def parse_player_args(parts: list[str]) -> tuple[str, int]:
-    """安全解析 `(friend_code, server_id)`，避免区服匹配误删好友码中的字母。"""
+def parse_player_intent(parts: list[str]) -> tuple[str, dict]:
+    """安全解析 `(friend_code, server_intent)`，避免区服匹配误删好友码中的字母，并区分精确/歧义/缺失区服。"""
     code = ""
     rest: list[str] = []
     for p in parts:
@@ -431,8 +615,18 @@ def parse_player_args(parts: list[str]) -> tuple[str, int]:
             code = p
         else:
             rest.append(p)
-    _left, srv = arona.extract_server(" ".join(rest))
-    return code, srv or 1
+    intent = arona.parse_server_intent(" ".join(rest))
+    return code, intent
+
+
+def parse_player_args(parts: list[str]) -> tuple[str, int]:
+    """安全解析 `(friend_code, server_id)`（向后兼容旧签名），避免区服匹配误删好友码中的字母。"""
+    code, intent = parse_player_intent(parts)
+    if intent["server_id"] is not None:
+        return code, int(intent["server_id"])
+    if intent["ambiguous"] and intent["kind"] == "intl":
+        return code, 5
+    return code, 1
 
 
 def is_event_admin(event) -> bool:
@@ -715,9 +909,12 @@ async def handle_ba(
             yield event.plain_result(render.card_failed({"reason": "卡片生成结果缺少图片路径"}))
         return
 
-    # 借学生模式：先拆区服 -> 再拆玩法类型 -> 再拆练度与好友数上限；缺失玩法且开启追问则暂存追问
+    # 借学生模式：先解析精确/歧义区服 -> 再拆玩法类型 -> 再拆练度与好友数上限；
+    # 命中歧义「国际服」0 请求先反问 5 个国际子服；缺失玩法且开启追问则暂存追问
     if head_low in ("借", "助战", "assist"):
-        rest, srv = arona.extract_server(" ".join(parts[1:]))
+        srv_intent = arona.parse_server_intent(" ".join(parts[1:]))
+        rest = srv_intent["rest"]
+        srv = srv_intent["server_id"]
         rest, atype = arona.extract_assist_type(rest)
         kw, filt = parse_assist_query(rest)
         if not kw:
@@ -736,10 +933,26 @@ async def handle_ba(
             return
 
         umo = event.unified_msg_origin
+        if srv_intent["ambiguous"]:
+            choices = srv_intent["choices"] or arona.INTL_SERVER_CHOICES
+            if hasattr(plugin, "_pending_assist_set"):
+                plugin._pending_assist_set(umo, {
+                    "awaiting": "server",
+                    "choices": choices,
+                    "sid": int(stu["id"]),
+                    "name": stu["name"],
+                    "server": None,
+                    "echelon_type": int(atype) if atype is not None else None,
+                    "filters": filt,
+                })
+            yield event.plain_result(render.assist_ask_server(stu["name"], choices))
+            return
+
         if atype is None:
             ask_type = plugin._assist_ask_type() if hasattr(plugin, "_assist_ask_type") else True
             if ask_type and hasattr(plugin, "_pending_assist_set"):
                 plugin._pending_assist_set(umo, {
+                    "awaiting": "type",
                     "sid": int(stu["id"]),
                     "name": stu["name"],
                     "server": srv or 1,
@@ -823,19 +1036,44 @@ async def handle_ba(
         yield event.plain_result(render.raid_teams(res, plugin._name_of))
         return
 
-    # 查玩家：按好友码与区服查询玩家档案 / 助战 / 排名
+    # 查玩家：按好友码与精确区服查询玩家档案 / 助战（缺区服或歧义国际服 0 请求反问）
     if head_low in ("查玩家", "玩家", "player"):
         if not parts[1:]:
             yield event.plain_result(render.player_usage())
             return
-        code, sid = parse_player_args(parts[1:])
+        code, srv_intent = parse_player_intent(parts[1:])
         if not code:
             yield event.plain_result(
                 "未识别到合法好友码：好友码是字母数字串（如 7 位 abcd123），不支持昵称查询。\n"
                 + render.player_usage()
             )
             return
-        res = await plugin._player_info(code, sid)
+        umo = event.unified_msg_origin
+        if srv_intent["ambiguous"]:
+            choices = srv_intent["choices"] or arona.INTL_SERVER_CHOICES
+            if hasattr(plugin, "_pending_player_set"):
+                plugin._pending_player_set(umo, {
+                    "code": code,
+                    "refresh": False,
+                    "kind": "intl",
+                    "choices": choices,
+                })
+            yield event.plain_result(render.player_ask_server(code, kind="intl", choices=choices, refresh=False))
+            return
+        if srv_intent["server_id"] is None:
+            choices = arona.PLAYER_SERVER_CHOICES
+            if hasattr(plugin, "_pending_player_set"):
+                plugin._pending_player_set(umo, {
+                    "code": code,
+                    "refresh": False,
+                    "kind": "missing",
+                    "choices": choices,
+                })
+            yield event.plain_result(render.player_ask_server(code, kind="missing", choices=choices, refresh=False))
+            return
+        if hasattr(plugin, "_pending_player_pop"):
+            plugin._pending_player_pop(umo)
+        res = await plugin._player_info(code, int(srv_intent["server_id"]))
         if not res.get("ok"):
             yield event.plain_result(render.raid_failed(res.get("reason")))
             return
@@ -844,19 +1082,44 @@ async def handle_ba(
         )
         return
 
-    # 刷新好友码：向什亭之匣强制刷新玩家最新档案与助战
+    # 刷新好友码：向什亭之匣强制刷新玩家最新档案与助战（缺区服或歧义国际服 0 请求反问）
     if head_low in ("刷新好友码", "刷新玩家", "refresh"):
         if not parts[1:]:
             yield event.plain_result(render.refresh_usage())
             return
-        code, sid = parse_player_args(parts[1:])
+        code, srv_intent = parse_player_intent(parts[1:])
         if not code:
             yield event.plain_result(
                 "未识别到合法好友码：好友码是字母数字串（如 7 位 abcd123）。\n"
                 + render.refresh_usage()
             )
             return
-        res = await plugin._refresh_friend(code, sid)
+        umo = event.unified_msg_origin
+        if srv_intent["ambiguous"]:
+            choices = srv_intent["choices"] or arona.INTL_SERVER_CHOICES
+            if hasattr(plugin, "_pending_player_set"):
+                plugin._pending_player_set(umo, {
+                    "code": code,
+                    "refresh": True,
+                    "kind": "intl",
+                    "choices": choices,
+                })
+            yield event.plain_result(render.player_ask_server(code, kind="intl", choices=choices, refresh=True))
+            return
+        if srv_intent["server_id"] is None:
+            choices = arona.PLAYER_SERVER_CHOICES
+            if hasattr(plugin, "_pending_player_set"):
+                plugin._pending_player_set(umo, {
+                    "code": code,
+                    "refresh": True,
+                    "kind": "missing",
+                    "choices": choices,
+                })
+            yield event.plain_result(render.player_ask_server(code, kind="missing", choices=choices, refresh=True))
+            return
+        if hasattr(plugin, "_pending_player_pop"):
+            plugin._pending_player_pop(umo)
+        res = await plugin._refresh_friend(code, int(srv_intent["server_id"]))
         if not res.get("ok"):
             yield event.plain_result(render.raid_failed(res.get("reason")))
             return
@@ -1021,6 +1284,13 @@ async def handle_ba(
             yield event.plain_result(render.search_failed(res.get("reason")))
             return
         yield event.plain_result(render.guide_text(kw, res.get("videos", [])))
+        return
+
+    # 兼容用户在 `/ba <编号或区服名>` 中直接回复未过期的反问追问
+    pending_hit = match_pending_reply(plugin, event.unified_msg_origin, " ".join(parts))
+    if pending_hit is not None:
+        async for item in execute_pending_reply(plugin, event, pending_hit):
+            yield item
         return
 
     async for item in handle_ba_skill_default(plugin, event, " ".join(parts)):

@@ -59,6 +59,26 @@ FRIEND_DETAIL_SERVERS: frozenset[int] = frozenset({1, 3, 5, 6, 7, 8, 9})
 # 官网 FavorRank（/api/friends/findRank）仅认 3 个区服：1(国服=官服+B服)、3(日服)、4(国际服大区)
 FIND_RANK_SERVERS: frozenset[int] = frozenset({1, 3, 4})
 
+# 国际服 5 个独立子服选项（遇到「国际服 / 海外服 / 外服」等歧义统称时反问，绝不默认回退 5）
+INTL_SERVER_CHOICES: tuple[tuple[int, str], ...] = (
+    (5, "全球服"),
+    (6, "港澳台"),
+    (7, "韩服"),
+    (8, "亚服"),
+    (9, "北美服"),
+)
+
+# 好友详情 7 个标准区服选项（未提供区服时追问；国服 1 自动覆盖官服+B服无需拆问）
+PLAYER_SERVER_CHOICES: tuple[tuple[int, str], ...] = (
+    (1, "国服（官服/B服）"),
+    (3, "日服"),
+    (5, "全球服"),
+    (6, "港澳台"),
+    (7, "韩服"),
+    (8, "亚服"),
+    (9, "北美服"),
+)
+
 
 def normalize_friend_server(server: int | str | None) -> int:
     """将区服 ID 归一化为 /api/friends/find 等好友详情接口认可的枚举值（B服 2 -> 1）。"""
@@ -1911,16 +1931,38 @@ def player_eliminate_history(
 
 
 # ------------------------------------------------------------------ 区服与助战类型解析
-# 区服关键词 -> arona server id（官网下拉 8 服：1官服/2B服/3日服/5全球服/6港澳台/7韩服/8亚服/9北美服；4=综合 为空）
-SERVER_KEYWORDS = {
-    "国服": 1, "官服": 1, "官方服": 1,
+# 精确无歧义区服关键词 -> arona server id（长词优先；不含「国际服 / 国际 / 海外服 / 外服」等歧义统称）
+EXACT_SERVER_KEYWORDS: dict[str, int] = {
+    "国服（官服/b服）": 1, "国服(官服/b服)": 1,
+    "国服（含官服/b服）": 1, "国服(含官服/b服)": 1,
+    "官服(国服)": 1, "官服（国服）": 1,
+    "国服/b服": 1, "官服/b服": 1,
     "b服": 2, "b站服": 2, "bilibili服": 2, "哔哩哔哩服": 2,
+    "国服": 1, "官服": 1, "官方服": 1,
     "日服": 3, "日文服": 3, "日本服": 3,
-    "全球服": 5, "全球": 5, "国际服": 5, "国际": 5, "global": 5,
+    "全球服": 5, "全球": 5, "global": 5,
     "港澳台服": 6, "港澳台": 6, "繁中服": 6, "繁中": 6, "台湾服": 6, "台服": 6, "tw": 6,
     "韩服": 7, "韩国服": 7, "kr": 7,
     "亚服": 8, "亚洲服": 8, "asia": 8,
     "北美服": 9, "北美": 9, "na": 9,
+}
+
+# 歧义国际服统称（不可默认回退为 5，必须反问 5 个独立国际子服）
+_AMBIGUOUS_INTL_COMPOUND_RE = re.compile(r"国际服\s*[\(（]\s*全球\s*[\)）]")
+AMBIGUOUS_INTL_KEYWORDS: tuple[str, ...] = (
+    "国际服(全球)",
+    "国际服（全球）",
+    "国际服",
+    "国际区",
+    "海外服",
+    "外服",
+    "国际",
+)
+
+# 兼容既有 SERVER_KEYWORDS（供 extract_server 与好友码词保护使用）
+SERVER_KEYWORDS = {
+    **EXACT_SERVER_KEYWORDS,
+    "国际服": 5, "国际": 5,
 }
 
 # 助战类型关键词 -> arona assistType 枚举值（长词优先匹配）
@@ -1943,15 +1985,96 @@ def _match_keyword(text: str, kw: str) -> re.Match[str] | None:
     return re.search(prefix + esc + suffix, text, flags=re.IGNORECASE)
 
 
-def extract_server(text: str) -> tuple[str, int | None]:
-    """从文本里摘出区服关键词，返回 (剩余文本, server_id)。"""
+def _strip_ambiguous_intl(text: str) -> str:
+    """剥离文本中残留的歧义国际服统称词与空括号。"""
+    t = _AMBIGUOUS_INTL_COMPOUND_RE.sub(" ", text or "")
+    for kw in sorted(AMBIGUOUS_INTL_KEYWORDS, key=len, reverse=True):
+        while True:
+            m = _match_keyword(t, kw)
+            if not m:
+                break
+            t = (t[:m.start()] + " " + t[m.end():]).strip()
+    t = re.sub(r"[\(（]\s*[\)）]", " ", t)
+    return " ".join(t.split())
+
+
+def parse_server_intent(text: str) -> dict:
+    """统一解析文本中的区服意图，严格区分精确区服与歧义国际服统称。
+
+    返回 dict:
+      - 命中精确区服词：{"ambiguous": False, "kind": None, "server_id": sid, "matched": word, "rest": rest, "choices": ()}
+        （长词优先；若同时写了「国际服 港澳台」或「国际服北美」，优先命中精确子服并把多余的「国际服」剥干净，不误反问）
+      - 仅命中歧义国际服统称（国际服(全球)/国际服/国际区/国际/海外服/外服）：
+        {"ambiguous": True, "kind": "intl", "server_id": None, "matched": word, "rest": rest, "choices": INTL_SERVER_CHOICES}
+      - 未提及区服：{"ambiguous": False, "kind": None, "server_id": None, "matched": "", "rest": text_clean, "choices": ()}
+    """
     t = text or ""
-    for kw in sorted(SERVER_KEYWORDS, key=len, reverse=True):
+    work = t
+    compound_matched = ""
+    m_comp = _AMBIGUOUS_INTL_COMPOUND_RE.search(work)
+    if m_comp:
+        compound_matched = m_comp.group(0)
+        work = (work[:m_comp.start()] + " " + work[m_comp.end():]).strip()
+
+    for kw in sorted(EXACT_SERVER_KEYWORDS, key=len, reverse=True):
+        m = _match_keyword(work, kw)
+        if m:
+            matched = m.group(0)
+            sid = EXACT_SERVER_KEYWORDS[kw]
+            left = (work[:m.start()] + " " + work[m.end():]).strip()
+            left = _strip_ambiguous_intl(left)
+            return {
+                "ambiguous": False,
+                "kind": None,
+                "server_id": sid,
+                "matched": matched,
+                "rest": left,
+                "choices": (),
+            }
+
+    if compound_matched:
+        return {
+            "ambiguous": True,
+            "kind": "intl",
+            "server_id": None,
+            "matched": compound_matched,
+            "rest": _strip_ambiguous_intl(work),
+            "choices": INTL_SERVER_CHOICES,
+        }
+
+    for kw in sorted(AMBIGUOUS_INTL_KEYWORDS, key=len, reverse=True):
         m = _match_keyword(t, kw)
         if m:
-            t = (t[:m.start()] + " " + t[m.end():]).strip()
-            return " ".join(t.split()), SERVER_KEYWORDS[kw]
-    return " ".join(t.split()), None
+            matched = m.group(0)
+            left = (t[:m.start()] + " " + t[m.end():]).strip()
+            left = _strip_ambiguous_intl(left)
+            return {
+                "ambiguous": True,
+                "kind": "intl",
+                "server_id": None,
+                "matched": matched,
+                "rest": left,
+                "choices": INTL_SERVER_CHOICES,
+            }
+
+    return {
+        "ambiguous": False,
+        "kind": None,
+        "server_id": None,
+        "matched": "",
+        "rest": " ".join(t.split()),
+        "choices": (),
+    }
+
+
+def extract_server(text: str) -> tuple[str, int | None]:
+    """从文本里摘出区服关键词，返回 (剩余文本, server_id)（向后兼容既有调用方与单测）。"""
+    intent = parse_server_intent(text)
+    if intent["server_id"] is not None:
+        return intent["rest"], int(intent["server_id"])
+    if intent["ambiguous"] and intent["kind"] == "intl":
+        return intent["rest"], 5
+    return intent["rest"], None
 
 
 def extract_assist_type(text: str) -> tuple[str, int | None]:

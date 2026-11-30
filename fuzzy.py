@@ -91,6 +91,8 @@ _PLAYER_INTENT_WORDS = (
 )
 _PLAYER_CORE_INTENT = ("练度", "助战", "档案", "资料", "玩家", "好友码", "信息", "面板", "刷新", "更新")
 _SERVER_LOWER_WORDS = {k.lower() for k in arona.SERVER_KEYWORDS}
+# 用于把精确解析出的 server_id 回写成无歧义区服词（id=5 回写为「全球服」而非歧义词「国际服」）
+_EXACT_SERVER_TOKEN = {**arona.SERVER_NAME, 5: "全球服"}
 
 # 总力战 / 大决战
 _RAID_TIER_RE = re.compile(r"([一二三123])档")
@@ -273,12 +275,6 @@ def _parse_player(text: str, data_dir: str = "") -> str | None:
         verb = m.group("verb")
         arg = m.group("arg").strip()
 
-        srv_id = None
-        if pre:
-            pre_left, srv_id = arona.extract_server(pre)
-            if pre_left.strip():
-                return None
-
         # 逐词拆好友码与区服，避免把好友码里包含的 "tw"/"kr"/"na" 误删成区服
         tokens = arg.split()
         code = ""
@@ -290,17 +286,22 @@ def _parse_player(text: str, data_dir: str = "") -> str | None:
                 rest_tokens.append(tok)
         if not code:
             return None
-        if rest_tokens:
-            left, arg_srv = arona.extract_server(" ".join(rest_tokens))
+
+        srv_raw = " ".join(x for x in (pre, *rest_tokens) if x).strip()
+        srv_name = ""
+        if srv_raw:
+            intent = arona.parse_server_intent(srv_raw)
+            left = intent["rest"]
             for w in ("练度", "助战", "资料", "档案", "信息", "面板", "的"):
                 left = left.replace(w, " ")
             if left.strip():
                 return None
-            if arg_srv:
-                srv_id = arg_srv
+            if intent["server_id"] is not None:
+                srv_name = _EXACT_SERVER_TOKEN.get(int(intent["server_id"]), "")
+            elif intent["ambiguous"]:
+                srv_name = "国际服"
 
         cmd_head = "刷新好友码" if verb.startswith(("刷新", "更新")) else "查玩家"
-        srv_name = arona.SERVER_NAME.get(srv_id, "") if srv_id else ""
         return f"{cmd_head} {code} {srv_name}".strip()
 
     # 自然中文好友码查询（如「查一下 p6xq9v2 练度」「p6xq9v2 查练度」「B服 p6xq9v2 练度」「刷新 p6xq9v2」）
@@ -318,13 +319,19 @@ def _parse_player(text: str, data_dir: str = "") -> str | None:
     if data_dir and _is_strict_student(data_dir, code) and not any(w in work for w in _PLAYER_EXPLICIT_WORDS):
         return None
     is_refresh = ("刷新" in work) or ("更新" in work)
-    work, srv_id = arona.extract_server(work)
+    intent = arona.parse_server_intent(work)
+    work = intent["rest"]
     for w in sorted(_PLAYER_INTENT_WORDS, key=len, reverse=True):
         work = work.replace(w, " ")
     if work.strip():
         return None
     cmd_head = "刷新好友码" if is_refresh else "查玩家"
-    srv_name = arona.SERVER_NAME.get(srv_id, "") if srv_id else ""
+    if intent["server_id"] is not None:
+        srv_name = _EXACT_SERVER_TOKEN.get(int(intent["server_id"]), "")
+    elif intent["ambiguous"]:
+        srv_name = "国际服"
+    else:
+        srv_name = ""
     return f"{cmd_head} {code} {srv_name}".strip()
 
 
@@ -427,7 +434,7 @@ def _parse_assist(text: str, data_dir: str) -> str | None:
         candidate = m.group(1).strip()
         if not candidate:
             continue
-        no_srv, _srv = arona.extract_server(candidate)
+        no_srv = arona.parse_server_intent(candidate)["rest"]
         no_type, _atype = arona.extract_assist_type(no_srv)
         student_kw, _filt = commands.parse_assist_query(no_type)
         if student_kw and _is_strict_student(data_dir, student_kw):
