@@ -494,60 +494,58 @@ class BAToolsMixin:
         server: str = "国服",
         refresh: bool = False,
     ) -> str:
-        """按好友码和区服查询（或强制刷新）玩家在《蔚蓝档案》的档案、助战位与总力战/大决战排名信息。
+        """按好友码和区服查询（或强制刷新）玩家在《蔚蓝档案》的档案、助战练度与主线进度（主调 `/api/friends/find`，首次查询会自动收录新码）。
 
-        **重要：只支持好友码（字母数字串，如 7 位 `abcd123`，不是纯数字 QQ 号），不支持昵称查询；且必须指定区服 `server`（什亭之匣已强制要求 `friends/findRank`、`friends/refresh` 必带 `server` 参数）。**
+        **重要规则（必读）：**
+        1. 只支持好友码（字母数字串，如 7 位 `p6xq9v2` / `abcd123`，不是纯数字 QQ 号），不支持昵称查询；
+        2. **国服（官服与 B服）在什亭之匣底层自动合并查询，并在返回结果中标明真实归属（国服/官服 或 B服）**，绝不需要分别查国服和 B服；
+        3. **严禁轮询或并行枚举全部区服！** 若查询返回 `ok=False` 或 `stop_retry=True`（尤其是 `quota_exhausted=True`），必须立刻停止调用本工具，直接向用户说明原因并请对方核对好友码与区服，严禁反复重试耗尽令牌额度。
 
-        当用户说「查一下『星落城心』的排名」这类用昵称的问法时：
-        不要猜测、不要编造，也不要直接调用本工具。
-        先反问用户：「能给我他的好友码和所在区服吗？这个查询只认好友码（如 abcd123），昵称查不到。」
-        拿到好友码和区服后再调用。用户明确要求「刷新好友码」时传 `refresh=True`。
+        当用户用昵称问「查一下『星落城心』的练度」时：不要猜测、不要编造，直接反问好友码与区服。用户明确要求「刷新好友码」时传 `refresh=True`。
 
         Args:
-            friend_code(string): 好友码，字母数字串（如 7 位 `abcd123`）。为空时本工具会提示缺少参数。
-            server(string): 区服（必传，默认国服），可选 国服 / 官服 / B服 / 日服 / 国际服(全球) / 港澳台 / 韩服 / 亚服 / 北美服。
+            friend_code(string): 好友码，字母数字串（如 7 位 `p6xq9v2` / `abcd123`）。为空时本工具会提示缺少参数。
+            server(string): 区服（默认国服，国服与 B服自动合并识别），可选 国服 / 官服 / B服 / 日服 / 国际服(全球) / 港澳台 / 韩服 / 亚服 / 北美服。
             refresh(bool): 是否强制向什亭之匣刷新该好友码的最新数据，默认 False。
 
         Returns:
-            JSON。`profile` 是玩家资料摘要，`assists` 是挂出的助战学生列表，`data` 是原始返回，
-            `rendered` 是格式化文本，`attribution` 是必须一起给出的数据来源。
-            若返回好友码错误，说明用户给的码或区服不对，让对方再确认一次。
+            JSON。`profile` 是玩家资料摘要，`assists` 是挂出的助战学生与练度列表，`server` 是真实区服，
+            `rendered` 是可直接展示的格式化文本，`attribution` 是必须一起给出的数据来源。
+            若返回 `stop_retry=True`，请立即停止重试并直接回复用户。
         """
         code = str(friend_code or "").strip()
         if not code:
             return json.dumps({
                 "ok": False,
+                "stop_retry": True,
                 "reason": "没有提供好友码",
                 "ask_user": "能给我他的好友码和所在区服吗？这个查询只认好友码（字母数字串，如 abcd123），昵称查不到。",
             }, ensure_ascii=False)
         await self._ensure_ready()
         sid = _resolve_server_id(server, default=1)
-        try:
-            if refresh:
-                res = await self._refresh_friend(code, sid)
-                if res.get("ok"):
-                    res["rendered"] = render.player_detail(res, self._name_of, refreshed=True)
-                return json.dumps(res, ensure_ascii=False)
-
-            rank_res = await asyncio.to_thread(arona.player_rank, code, sid, self.data_dir)
-            detail_res = None
-            try:
-                detail_res = await asyncio.to_thread(arona.player_detail, code, sid, self.data_dir)
-            except Exception:  # noqa: BLE001
-                detail_res = None
-            out = dict(rank_res)
-            if isinstance(detail_res, dict) and detail_res.get("ok"):
-                out["profile"] = detail_res.get("profile") or out.get("profile")
-                out["assists"] = detail_res.get("assists") or []
-                out["rendered"] = render.player_detail(detail_res, self._name_of, rank_res=rank_res)
-            else:
-                out["rendered"] = render.player_detail(out, self._name_of, rank_res=rank_res)
+        if refresh:
+            res = await self._refresh_friend(code, sid)
+        else:
+            res = await self._player_info(code, sid)
+        if isinstance(res, dict) and res.get("ok"):
+            out = dict(res)
+            out["rendered"] = render.player_detail(out, self._name_of, refreshed=bool(refresh))
             return json.dumps(out, ensure_ascii=False)
-        except Exception as exc:  # noqa: BLE001
-            msg = str(exc)
-            if "好友码" in msg or "3025" in msg:
-                msg = "好友码或区服不对，请让对方再确认一次（字母数字串，如 7 位 abcd123，并核对区服）。"
-            return json.dumps({"ok": False, "reason": msg}, ensure_ascii=False)
+
+        err_out = dict(res) if isinstance(res, dict) else {"ok": False, "reason": "玩家查询失败"}
+        err_out["ok"] = False
+        err_out["stop_retry"] = True
+        if err_out.get("quota_exhausted"):
+            err_out.setdefault(
+                "hint",
+                "什亭之匣接口额度暂时用尽（4003），请立即停止重试，提醒用户稍后再试。",
+            )
+        else:
+            err_out.setdefault(
+                "hint",
+                "请勿轮询其他区服重试！国服与 B服已自动合并查询；请直接请用户核对好友码与所属区服（如日服/国际服等）。",
+            )
+        return json.dumps(err_out, ensure_ascii=False)
 
     @llm_tool(name="query_ba_assist")
     async def query_ba_assist(

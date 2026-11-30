@@ -105,10 +105,171 @@ def _load_json_cached(path: str, *, key: str | None = None, transform=None):
     return obj
 
 
-def clear_cache() -> None:
-    """清空进程内 JSON 缓存（测试或强制重载用）。"""
+def clear_cache() -> int:
+    """清空进程内 JSON 缓存（测试或强制重载用），返回清理条目数。"""
     with _MEM_LOCK:
+        n = len(_MEM_CACHE)
         _MEM_CACHE.clear()
+        return n
+
+
+def cache_stats() -> dict:
+    """返回进程内 JSON 内存缓存统计（只读）。"""
+    with _MEM_LOCK:
+        entries = len(_MEM_CACHE)
+        keys = sorted(
+            os.path.basename(k[:-12] if k.endswith(":transformed") else k)
+            for k in _MEM_CACHE.keys()
+        )
+    return {"entries": entries, "keys": keys}
+
+
+# 10 张核心与辅助表的规范清单：(文件名, 中文名, 分类, 刷新周期秒数)
+TABLES: tuple[tuple[str, str, str, int], ...] = (
+    (STUDENTS_FILE, "学生核心表", "core", MAX_AGE_SECONDS),
+    (NAMES_FILE, "七语言名称表", "core", MAX_AGE_SECONDS),
+    (EQUIP_FILE, "装备表", "aux", MAX_AGE_SECONDS),
+    (ITEMS_FILE, "道具与礼物表", "aux", MAX_AGE_SECONDS),
+    (FURNITURE_FILE, "互动家具表", "aux", MAX_AGE_SECONDS),
+    (STAGES_FILE, "主线与困难关卡表", "aux", MAX_AGE_SECONDS),
+    (RAIDS_FILE, "Boss 与总力表", "aux", MAX_AGE_SECONDS),
+    (SUMMONS_FILE, "召唤物表", "aux", MAX_AGE_SECONDS),
+    (LOCALIZATION_FILE, "中文词条表", "aux", MAX_AGE_SECONDS),
+    (CONFIG_FILE, "区服日程配置表", "aux", MAX_AGE_SECONDS),
+)
+
+
+def _count_table_records(filename: str, raw: object) -> int:
+    if isinstance(raw, list):
+        return len(raw)
+    if not isinstance(raw, dict):
+        return 0
+    if filename == RAIDS_FILE:
+        total = 0
+        for v in raw.values():
+            if isinstance(v, (list, dict)):
+                total += len(v)
+        return total or len(raw)
+    return len(raw)
+
+
+def telemetry(data_dir: str | None = None) -> dict:
+    """只读采集 SchaleDB 10 张表与 ETag/刷新周期遥测，绝不触发网络请求。"""
+    dir_path = _resolve(data_dir)
+    now = time.time()
+    with _MEM_LOCK:
+        mem_keys = set(_MEM_CACHE.keys())
+
+    tables: list[dict] = []
+    tables_ready = 0
+    aux_ready = 0
+    aux_total = 0
+    student_count = 0
+    langs_count = 0
+    students_mtime = 0.0
+    total_size_bytes = 0
+
+    for fname, label, kind, ttl_s in TABLES:
+        if kind == "aux":
+            aux_total += 1
+        path = os.path.join(dir_path, fname)
+        sig = _file_sig(path)
+        exists = sig is not None
+        size_bytes = int(sig[1]) if sig is not None else 0
+        updated_ts = float(sig[0] / 1e9) if sig is not None else 0.0
+        total_size_bytes += size_bytes
+
+        rec_count = 0
+        if exists:
+            try:
+                raw = _load_json_cached(path)
+                rec_count = _count_table_records(fname, raw)
+                if fname == STUDENTS_FILE:
+                    student_count = rec_count
+                    students_mtime = updated_ts
+                elif fname == NAMES_FILE and isinstance(raw, dict) and raw:
+                    first = next(iter(raw.values()))
+                    if isinstance(first, dict):
+                        langs_count = len(first)
+            except Exception:  # noqa: BLE001
+                rec_count = 0
+
+        ready = exists and rec_count > 0
+        if ready:
+            tables_ready += 1
+            if kind == "aux":
+                aux_ready += 1
+
+        next_refresh_ts = (updated_ts + ttl_s) if updated_ts > 0 else 0.0
+        expires_in_s = max(0, int(next_refresh_ts - now)) if next_refresh_ts > 0 else 0
+        expired = bool(next_refresh_ts > 0 and now >= next_refresh_ts)
+        in_mem = (path in mem_keys) or (f"{path}:transformed" in mem_keys)
+
+        tables.append(
+            {
+                "file": fname,
+                "label": label,
+                "kind": kind,
+                "exists": exists,
+                "ready": ready,
+                "record_count": rec_count,
+                "size_bytes": size_bytes,
+                "size_kb": round(size_bytes / 1024, 1),
+                "updated_ts": updated_ts,
+                "ttl_s": int(ttl_s),
+                "next_refresh_ts": next_refresh_ts,
+                "expires_in_s": expires_in_s,
+                "expired": expired,
+                "in_mem_cache": in_mem,
+            }
+        )
+
+    meta = _load_meta(dir_path)
+    meta_sig = _file_sig(os.path.join(dir_path, META_FILE))
+    if meta_sig is not None:
+        total_size_bytes += int(meta_sig[1])
+
+    etag = str(meta.get("etag") or "").strip()
+    try:
+        checked_ts = float(meta.get("checked_at") or 0.0)
+    except (TypeError, ValueError):
+        checked_ts = 0.0
+
+    next_probe_ts = (checked_ts + CHECK_INTERVAL) if checked_ts > 0 else 0.0
+    probe_in_s = max(0, int(next_probe_ts - now)) if next_probe_ts > 0 else 0
+    probe_overdue = bool(next_probe_ts > 0 and now >= next_probe_ts)
+
+    next_full_refresh_ts = (students_mtime + MAX_AGE_SECONDS) if students_mtime > 0 else 0.0
+    full_refresh_in_s = max(0, int(next_full_refresh_ts - now)) if next_full_refresh_ts > 0 else 0
+    full_refresh_overdue = bool(next_full_refresh_ts > 0 and now >= next_full_refresh_ts)
+
+    with _MEM_LOCK:
+        mem_entries = len(_MEM_CACHE)
+
+    return {
+        "ready": student_count > 0,
+        "student_count": student_count,
+        "langs_count": langs_count,
+        "tables_ready": tables_ready,
+        "tables_total": len(TABLES),
+        "aux_ready": aux_ready,
+        "aux_total": aux_total,
+        "tables": tables,
+        "etag": etag,
+        "updated_ts": students_mtime,
+        "checked_ts": checked_ts,
+        "check_interval_s": int(CHECK_INTERVAL),
+        "max_age_s": int(MAX_AGE_SECONDS),
+        "next_probe_ts": next_probe_ts,
+        "probe_in_s": probe_in_s,
+        "probe_overdue": probe_overdue,
+        "next_full_refresh_ts": next_full_refresh_ts,
+        "full_refresh_in_s": full_refresh_in_s,
+        "full_refresh_overdue": full_refresh_overdue,
+        "total_size_bytes": total_size_bytes,
+        "total_size_mb": round(total_size_bytes / (1024 * 1024), 2),
+        "mem_cache_entries": mem_entries,
+    }
 
 
 def _index_by_id(raw) -> dict[int, dict]:

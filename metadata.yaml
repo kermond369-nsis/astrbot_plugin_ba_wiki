@@ -1,10 +1,11 @@
 name: astrbot_plugin_ba_wiki
 display_name: 蔚蓝档案数值查询
 author: kermond369-nsis
-version: 0.9.0
-desc: BA 全能查询插件：高清综合卡片图（SQLite 索引预生成）、技能与局外/局内双面板、总力战/大决战档线配队、助战与好友码查询刷新、养成材料/礼物/碎片/召唤物/生日/Boss/日程/筛选/对比、测评卡与 B 站攻略；支持免斜杠泛指令与七语言绰号。
+version: 0.9.1
+astrbot_version: ">=4.16,<5"
+desc: BA 全能查询插件：高清综合卡片图（SQLite 索引预生成）、技能与局外/局内双面板、总力战/大决战档线配队、助战与好友码查询刷新、养成材料/礼物/碎片/召唤物/生日/Boss/日程/筛选/对比、测评卡与 B 站攻略；支持免斜杠泛指令、七语言绰号与独立可视化运行监视和管理员运维控制台。
 repo: https://github.com/kermond369-nsis/astrbot_plugin_ba_wiki
-short_desc: BA 综合卡片 + 双面板 + 总力/大决战 + 养成图鉴 + 免斜杠查询
+short_desc: BA 综合卡片 + 双面板 + 总力/大决战 + 养成图鉴 + 监控运维控制台
 category: 工具
 tags:
   - 蔚蓝档案

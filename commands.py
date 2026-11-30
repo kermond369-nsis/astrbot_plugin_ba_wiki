@@ -435,7 +435,40 @@ def parse_player_args(parts: list[str]) -> tuple[str, int]:
     return code, srv or 1
 
 
-async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None = None):
+def is_event_admin(event) -> bool:
+    """检查事件发送者是否为管理员（fail-closed：无 is_admin 方法或异常时返回 False）。"""
+    fn = getattr(event, "is_admin", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+async def handle_ba_skill_default(plugin, event: AstrMessageEvent, text: str):
+    """仅执行默认技能查询路径（供 `/ba 技能` 与 `/ba <角色> [槽位] [等级]` 低优先级兜底使用）。"""
+    parts = (text or "").strip().split()
+    if not parts:
+        yield event.plain_result(render.skill_usage())
+        return
+    keyword, skill, level = parse_skill_query(parts)
+    result = await plugin._query(keyword, skill, level)
+    if not result.get("ok"):
+        yield event.plain_result(
+            render.skill_not_found(result.get("reason", "未知原因"), result.get("suggest"))
+        )
+        return
+    yield event.plain_result(render.skill_text(result))
+
+
+async def handle_ba(
+    plugin,
+    event: AstrMessageEvent,
+    text_override: str | None = None,
+    *,
+    admin_verified: bool = False,
+):
     """把一条 /ba 指令（或泛指令翻译后的子命令）转成回复消息（async generator）。"""
     raw = event.message_str if text_override is None else text_override
     text = (raw or "").strip()
@@ -453,11 +486,23 @@ async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None =
         yield event.plain_result(render.main_help())
         return
 
-    # 字体：检查/修复文本转图片用的 CJK 字体
+    # 显式技能子指令：/ba 技能 <角色> [槽位] [等级]
+    if head_low in ("技能", "skill", "skills"):
+        if not parts[1:]:
+            yield event.plain_result(render.skill_usage())
+            return
+        async for item in handle_ba_skill_default(plugin, event, " ".join(parts[1:])):
+            yield item
+        return
+
+    # [管理员] 字体：检查/修复文本转图片用的 CJK 字体
     if head_low in ("字体", "font", "字体修复"):
+        if not admin_verified and not is_event_admin(event):
+            yield event.plain_result(render.admin_only("字体"))
+            return
         from .sources import font as font_src
 
-        want_fix = any(p in ("修复", "下载", "fix", "download", "install") for p in parts[1:]) or head == "字体修复"
+        want_fix = any(p.lower() in ("修复", "下载", "fix", "download", "install") for p in parts[1:]) or head == "字体修复"
         mirror_prefix = plugin._font_mirror_prefix() if hasattr(plugin, "_font_mirror_prefix") else ""
         try:
             res = await asyncio.to_thread(
@@ -473,7 +518,136 @@ async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None =
         yield event.plain_result(render.font_report(res))
         return
 
-    # 综合卡片：高清 PNG 长图（支持 /ba 卡片 状态、/ba 卡片 预生成、/ba 卡片 [重绘] <角色>）
+    # [管理员] 卡片状态：查看 SQLite 综合卡片预生成进度
+    if head_low in ("卡片状态", "card_status", "图鉴状态"):
+        if not admin_verified and not is_event_admin(event):
+            yield event.plain_result(render.admin_only("卡片状态"))
+            return
+        res = await plugin._card_store_status()
+        if not res.get("ok", True) and res.get("reason"):
+            yield event.plain_result(render.card_failed(res))
+            return
+        yield event.plain_result(render.card_store_status(res))
+        return
+
+    # [管理员] 卡片预生成：触发增量/全量预构建或停止任务
+    if head_low in ("卡片预生成", "card_prebuild", "预生成卡片"):
+        if not admin_verified and not is_event_admin(event):
+            yield event.plain_result(render.admin_only("卡片预生成"))
+            return
+        rest_low = {p.lower() for p in parts[1:]}
+        if rest_low & {"停止", "取消", "stop", "cancel"}:
+            stop_fn = getattr(plugin, "_stop_card_prebuild", None)
+            stopped = bool(stop_fn()) if callable(stop_fn) else False
+            if stopped:
+                yield event.plain_result("已发送停止信号，正在优雅中止后台综合卡片预构建任务。")
+            else:
+                yield event.plain_result("当前没有正在运行的后台综合卡片预构建任务。")
+            return
+        want_force = bool(rest_low & {"强制", "全量", "重绘", "force"})
+        task = plugin._kick_card_prebuild(force=want_force, delay=0.0)
+        if task is None:
+            yield event.plain_result("后台预生成未能启动（当前没有可用事件循环）。")
+        else:
+            mode_s = "全量强制重绘" if want_force else "增量预构建"
+            scope_s = "将重绘全部角色" if want_force else "仅处理新增/数据变动角色"
+            yield event.plain_result(
+                f"已启动综合卡片后台{mode_s}（{scope_s}），"
+                "稍后可发 /ba 卡片状态 查看进度。"
+            )
+        return
+
+    # [管理员] 卡片重绘：强制重绘单张角色综合卡片
+    if head_low in ("卡片重绘", "重绘卡片", "card_rebuild"):
+        if not admin_verified and not is_event_admin(event):
+            yield event.plain_result(render.admin_only("卡片重绘"))
+            return
+        kw = " ".join(parts[1:]).strip()
+        if not kw:
+            yield event.plain_result(render.card_rebuild_usage())
+            return
+        res = await plugin._student_card(kw, force=True)
+        if not res.get("ok"):
+            yield event.plain_result(render.card_failed(res))
+            return
+        path = res.get("image_path") or ""
+        if path:
+            yield event.image_result(path)
+        yield event.plain_result(render.card_rebuild_caption(res))
+        return
+
+    # [管理员] 清缓存：按目标清理进程内存 / 查询 / 会话 / 图标素材 / 测评图缓存
+    if head_low in ("清缓存", "清理缓存", "clear_cache"):
+        if not admin_verified and not is_event_admin(event):
+            yield event.plain_result(render.admin_only("清缓存"))
+            return
+        target_arg = " ".join(parts[1:]).strip().lower()
+        target_map = {
+            "": "memory",
+            "内存": "memory",
+            "缓存": "memory",
+            "memory": "memory",
+            "cache": "memory",
+            "查询": "query",
+            "arona": "query",
+            "b站": "query",
+            "bilibili": "query",
+            "query": "query",
+            "会话": "sessions",
+            "翻页": "sessions",
+            "session": "sessions",
+            "sessions": "sessions",
+            "素材": "card_assets",
+            "图标": "card_assets",
+            "图标素材": "card_assets",
+            "assets": "card_assets",
+            "card_assets": "card_assets",
+            "测评图": "review_images",
+            "测评缓存": "review_images",
+            "测评": "review_images",
+            "review": "review_images",
+            "review_images": "review_images",
+            "全部": "all",
+            "全量": "all",
+            "all": "all",
+        }
+        target = target_map.get(target_arg)
+        if target is None:
+            yield event.plain_result(render.cache_clear_usage())
+            return
+        clear_fn = getattr(plugin, "_clear_caches", None)
+        if callable(clear_fn):
+            res = await clear_fn(target)
+            if not res.get("ok"):
+                yield event.plain_result(f"清理缓存失败：{res.get('reason') or '未知错误'}")
+                return
+            yield event.plain_result(render.cache_clear_report(res))
+            return
+        refresh_fn = getattr(plugin, "_refresh_all_data", None)
+        if callable(refresh_fn):
+            res = await refresh_fn(cache_only=True, force=False)
+            yield event.plain_result(render.refresh_data_report(res))
+            return
+        yield event.plain_result("当前插件实例不支持缓存清理接口。")
+        return
+
+    # [管理员] 刷新数据
+    if head_low in ("刷新数据", "reload_data", "同步数据"):
+        if not admin_verified and not is_event_admin(event):
+            yield event.plain_result(render.admin_only("刷新数据"))
+            return
+        rest_low = {p.lower() for p in parts[1:]}
+        cache_only = bool(rest_low & {"缓存", "清缓存", "cache"})
+        want_force = bool(rest_low & {"强制", "全量", "force"})
+        refresh_fn = getattr(plugin, "_refresh_all_data", None)
+        if not callable(refresh_fn):
+            yield event.plain_result("当前插件实例不支持数据刷新接口。")
+            return
+        res = await refresh_fn(cache_only=cache_only, force=want_force)
+        yield event.plain_result(render.refresh_data_report(res))
+        return
+
+    # 综合卡片：高清 PNG 长图（兼容旧写法 /ba 卡片 状态、/ba 卡片 预生成，带管理员守卫防绕过）
     if head_low in ("卡片", "图鉴", "card"):
         rest_parts = parts[1:]
         if not rest_parts:
@@ -481,6 +655,9 @@ async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None =
             return
         sub0 = rest_parts[0].lower()
         if sub0 in ("状态", "进度", "status"):
+            if not admin_verified and not is_event_admin(event):
+                yield event.plain_result(render.admin_only("卡片状态"))
+                return
             res = await plugin._card_store_status()
             if not res.get("ok", True) and res.get("reason"):
                 yield event.plain_result(render.card_failed(res))
@@ -488,15 +665,28 @@ async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None =
             yield event.plain_result(render.card_store_status(res))
             return
         if sub0 in ("预生成", "预构建", "全量生成", "prebuild"):
-            want_force = any(p.lower() in ("强制", "全量", "重绘", "force") for p in rest_parts[1:])
+            if not admin_verified and not is_event_admin(event):
+                yield event.plain_result(render.admin_only("卡片预生成"))
+                return
+            rest_low = {p.lower() for p in rest_parts[1:]}
+            if rest_low & {"停止", "取消", "stop", "cancel"}:
+                stop_fn = getattr(plugin, "_stop_card_prebuild", None)
+                stopped = bool(stop_fn()) if callable(stop_fn) else False
+                yield event.plain_result(
+                    "已发送停止信号，正在优雅中止后台综合卡片预构建任务。"
+                    if stopped
+                    else "当前没有正在运行的后台综合卡片预构建任务。"
+                )
+                return
+            want_force = bool(rest_low & {"强制", "全量", "重绘", "force"})
             task = plugin._kick_card_prebuild(force=want_force, delay=0.0)
             if task is None:
                 yield event.plain_result("后台预生成未能启动（当前没有可用事件循环）。")
             else:
                 mode_s = "全量强制重绘" if want_force else "增量预构建"
                 yield event.plain_result(
-                    f"已启动综合卡片后台{mode_s}（仅处理新增/数据变动角色），"
-                    "稍后可发 /ba 卡片 状态 查看进度。"
+                    f"已启动综合卡片后台{mode_s}（{'将重绘全部角色' if want_force else '仅处理新增/数据变动角色'}），"
+                    "稍后可发 /ba 卡片状态 查看进度。"
                 )
             return
 
@@ -507,6 +697,9 @@ async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None =
                 force = True
             else:
                 cleaned.append(p)
+        if force and not admin_verified and not is_event_admin(event):
+            yield event.plain_result(render.admin_only("卡片重绘"))
+            return
         kw = " ".join(cleaned).strip()
         if not kw:
             yield event.plain_result(render.card_usage())
@@ -830,13 +1023,5 @@ async def handle_ba(plugin, event: AstrMessageEvent, text_override: str | None =
         yield event.plain_result(render.guide_text(kw, res.get("videos", [])))
         return
 
-    keyword, skill, level = parse_skill_query(parts)
-
-    result = await plugin._query(keyword, skill, level)
-    if not result.get("ok"):
-        yield event.plain_result(
-            render.skill_not_found(result.get("reason", "未知原因"), result.get("suggest"))
-        )
-        return
-
-    yield event.plain_result(render.skill_text(result))
+    async for item in handle_ba_skill_default(plugin, event, " ".join(parts)):
+        yield item

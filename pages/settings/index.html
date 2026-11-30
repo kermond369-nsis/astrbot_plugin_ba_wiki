@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>蔚蓝档案数值查询 · 运行监视与管理员运维控制台</title>
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        var attr = root.getAttribute("data-theme");
+        if (attr === "dark" || attr === "light") return;
+        var q = new URLSearchParams(window.location.search).get("theme");
+        if (q === "dark" || q === "light") {
+          root.dataset.theme = q;
+          return;
+        }
+        if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          root.dataset.theme = "dark";
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧导航栏 -->
+    <aside class="sidebar" aria-label="控制台导航">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="24" height="24" fill="none">
+            <circle cx="18" cy="18" r="13" stroke="currentColor" stroke-width="2.4" opacity="0.92" />
+            <ellipse cx="18" cy="18" rx="15" ry="6.2" stroke="currentColor" stroke-width="2" transform="rotate(-24 18 18)" />
+            <circle cx="18" cy="18" r="3.4" fill="currentColor" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title" id="brand-title">蔚蓝档案数值查询</div>
+          <div class="brand-sub">运行监视与运维控制台</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" role="tablist" aria-label="控制台分区">
+        <button class="nav-item active" type="button" role="tab" aria-selected="true" data-tab="monitor">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <rect x="2.5" y="3" width="6.5" height="6" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="11" y="3" width="6.5" height="4.2" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="11" y="9.2" width="6.5" height="7.8" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+              <rect x="2.5" y="11" width="6.5" height="6" rx="1.5" stroke="currentColor" stroke-width="1.6"/>
+            </svg>
+          </span>
+          <span class="nav-label">运行监视与运维</span>
+          <span class="nav-badge" id="badge-monitor">—</span>
+        </button>
+
+        <button class="nav-item" type="button" role="tab" aria-selected="false" data-tab="cards">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <rect x="3" y="3.5" width="14" height="13" rx="2.5" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M6.5 8h7M6.5 11.5h4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="nav-label">卡片库明细</span>
+          <span class="nav-badge" id="badge-cards">—</span>
+        </button>
+
+        <button class="nav-item" type="button" role="tab" aria-selected="false" data-tab="settings">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <path d="M4 6h12M4 10h12M4 14h12" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+              <circle cx="7" cy="6" r="2" fill="currentColor"/>
+              <circle cx="13" cy="10" r="2" fill="currentColor"/>
+              <circle cx="9" cy="14" r="2" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="nav-label">功能与泛指令</span>
+          <span class="nav-badge hidden" id="badge-settings-dirty">未保存</span>
+        </button>
+
+        <button class="nav-item" type="button" role="tab" aria-selected="false" data-tab="aliases">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <path d="M3.5 10.5l6.2-6.2a1.5 1.5 0 0 1 1.06-.44H15.5a1 1 0 0 1 1 1v4.74a1.5 1.5 0 0 1-.44 1.06l-6.2 6.2a1.5 1.5 0 0 1-2.12 0L3.5 12.62a1.5 1.5 0 0 1 0-2.12z" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="13" cy="7" r="1.2" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="nav-label">别名表管理</span>
+          <span class="nav-badge" id="badge-aliases">0</span>
+        </button>
+
+        <button class="nav-item" type="button" role="tab" aria-selected="false" data-tab="font">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <path d="M5 15.5L9.5 4.5h1L15 15.5M6.8 11.8h6.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span class="nav-label">字体与诊断</span>
+          <span class="nav-badge" id="badge-font">—</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-row">
+          <span class="status-dot" id="runtime-dot"></span>
+          <span id="runtime-text">正在连接…</span>
+          <span class="version-pill" id="plugin-version">v0.9.1</span>
+        </div>
+        <div class="meta-row">
+          <span class="meta-muted" id="runtime-uptime">运行时长：—</span>
+        </div>
+        <div class="meta-path" id="plugin-data-dir" title="">数据目录：读取中…</div>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="page-title">运行监视与运维总览</h1>
+          <p class="page-desc" id="page-desc">实时监视 6 条上游数据流、更新倒计时、综合卡片版本、内存/磁盘缓存，并执行管理员手工维护。</p>
+        </div>
+        <div class="topbar-actions">
+          <span class="pill pill-muted" id="pill-students">学生：—</span>
+          <span class="pill pill-muted" id="pill-arona">Arona：—</span>
+          <span class="pill pill-muted" id="pill-refreshed">采集：—</span>
+          <button class="btn btn-ghost" type="button" id="btn-refresh-all">刷新</button>
+          <button class="btn btn-primary hidden" type="button" id="btn-save-top">保存设置</button>
+        </div>
+      </header>
+
+      <div class="alert-bar hidden" id="global-alert" role="status"></div>
+
+      <div class="content-area">
+        <!-- Tab 1: 运行监视与运维总览（默认首屏） -->
+        <section class="tab-panel active" id="tab-monitor" role="tabpanel">
+          <div class="stack">
+            <!-- 顶部 4 张 KPI 状态卡 -->
+            <div class="hero-kpi-grid">
+              <div class="hero-kpi">
+                <div class="hero-kpi-head">
+                  <span class="hero-kpi-label">数据流就绪度</span>
+                  <span class="pill pill-muted" id="kpi-mon-streams-pill">检查中</span>
+                </div>
+                <div class="hero-kpi-val" id="kpi-mon-streams">— / 6</div>
+                <div class="hero-kpi-sub" id="kpi-mon-streams-sub">SchaleDB 核心表：— / 10</div>
+              </div>
+
+              <div class="hero-kpi">
+                <div class="hero-kpi-head">
+                  <span class="hero-kpi-label">综合卡片库状态</span>
+                  <span class="pill pill-brand" id="kpi-mon-cards-ver">v2</span>
+                </div>
+                <div class="hero-kpi-val" id="kpi-mon-cards">— / —</div>
+                <div class="hero-kpi-sub" id="kpi-mon-cards-sub">最新渲染：— · 平均耗时：—</div>
+              </div>
+
+              <div class="hero-kpi">
+                <div class="hero-kpi-head">
+                  <span class="hero-kpi-label">缓存全景（内存 / 磁盘）</span>
+                  <span class="pill pill-muted" id="kpi-mon-cache-pill">8 内存 · 6 磁盘</span>
+                </div>
+                <div class="hero-kpi-val" id="kpi-mon-cache">— 条 · — MB</div>
+                <div class="hero-kpi-sub" id="kpi-mon-cache-sub">成品图 / 素材 / 测评图 / DB / 数据</div>
+              </div>
+
+              <div class="hero-kpi">
+                <div class="hero-kpi-head">
+                  <span class="hero-kpi-label">下次自动更新倒计时</span>
+                  <span class="pill pill-muted" id="kpi-mon-next-pill">按需懒刷新</span>
+                </div>
+                <div class="hero-kpi-val mono-num" id="kpi-mon-next">—</div>
+                <div class="hero-kpi-sub" id="kpi-mon-next-sub">正在计算上游刷新周期…</div>
+              </div>
+            </div>
+
+            <!-- 数据流与刷新周期监视表 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">数据流与刷新周期监视（6 条上游流）</h2>
+                  <p class="card-sub" id="mon-schedule-note">采用按需懒刷新机制：到期后在下次查询、重启预热或手动触发时拉取上游。</p>
+                </div>
+                <div class="inline-form compact">
+                  <button class="btn btn-ghost btn-sm" type="button" id="btn-toggle-schale-tables">展开 SchaleDB 10 张表</button>
+                  <button class="btn btn-primary btn-sm" type="button" id="btn-mon-sync-all">强制刷新全部上游</button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>数据流</th>
+                      <th>状态</th>
+                      <th>规模与版本 / ETag</th>
+                      <th>上次更新</th>
+                      <th>下次自动更新与倒计时</th>
+                      <th>磁盘占用</th>
+                      <th class="col-actions">快速操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mon-streams-tbody">
+                    <tr><td colspan="7" class="muted-cell">正在采集数据流遥测…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <!-- 可展开的 SchaleDB 10 张表明细 -->
+              <div class="subtable-panel hidden" id="mon-schale-tables-wrap">
+                <div class="subtable-head">
+                  <span class="subtable-title">SchaleDB 10 张核心与辅助表明细（7 天兜底刷新周期）</span>
+                  <span class="muted-text" id="mon-schale-meta-line">ETag：—</span>
+                </div>
+                <div class="table-wrap compact-wrap">
+                  <table class="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>表名 / 文件</th>
+                        <th>状态</th>
+                        <th>记录数</th>
+                        <th>文件体积</th>
+                        <th>上次落盘</th>
+                        <th>7 天周期倒计时</th>
+                        <th>内存缓存</th>
+                      </tr>
+                    </thead>
+                    <tbody id="mon-schale-tables-tbody">
+                      <tr><td colspan="7" class="muted-cell">暂无表数据</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="result-box hidden" id="mon-arona-result"></div>
+            </div>
+
+            <!-- 进程内缓存 & 磁盘缓存双栏监视 -->
+            <div class="dual-grid">
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <h2 class="card-title">进程内热缓存监视（8 项）</h2>
+                    <p class="card-sub">实时展示各模块内存表条目数、容量上限与剩余 TTL。</p>
+                  </div>
+                  <span class="pill pill-brand" id="mon-mem-total">0 条</span>
+                </div>
+                <div class="table-wrap compact-wrap">
+                  <table class="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>缓存模块</th>
+                        <th>条目 / 上限</th>
+                        <th>说明 / TTL</th>
+                      </tr>
+                    </thead>
+                    <tbody id="mon-mem-tbody">
+                      <tr><td colspan="3" class="muted-cell">读取中…</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <h2 class="card-title">磁盘缓存与数据占用（6 项）</h2>
+                    <p class="card-sub">白名单统计成品图、图标素材、测评图、SQLite 与公开数据（严禁触碰凭据）。</p>
+                  </div>
+                  <span class="pill pill-brand" id="mon-disk-total">0 MB</span>
+                </div>
+                <div class="table-wrap compact-wrap">
+                  <table class="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>存储分类</th>
+                        <th>文件数</th>
+                        <th>占用体积</th>
+                        <th class="col-actions-sm">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="mon-disk-tbody">
+                      <tr><td colspan="4" class="muted-cell">读取中…</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- 管理员手工维护中心 -->
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">管理员手工运维控制台</h2>
+                  <p class="card-sub">与聊天端管理员指令（/ba 清缓存、/ba 卡片预生成、/ba 卡片重绘、/ba 刷新数据、/ba 字体）100% 能力对齐。</p>
+                </div>
+                <span class="pill pill-ok">安全防抖 · 绝不触碰凭据</span>
+              </div>
+
+              <div class="ops-grid">
+                <!-- 组 1: 缓存维护 -->
+                <div class="ops-box">
+                  <div class="ops-box-title">缓存维护</div>
+                  <p class="ops-box-desc">按分类安全清理内存或可再生磁盘素材缓存，绝不删除成品图、别名表与凭据。</p>
+                  <div class="ops-btn-list">
+                    <button class="btn btn-primary btn-sm" type="button" id="btn-ops-clear-memory">清理全部内存缓存</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="btn-ops-clear-query">清理 Arona / B站查询缓存</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="btn-ops-clear-sessions">清理翻页与追问会话</button>
+                    <button class="btn btn-warn btn-sm" type="button" id="btn-ops-clear-assets">清理卡片图标素材 (card_assets/)</button>
+                    <button class="btn btn-warn btn-sm" type="button" id="btn-ops-clear-review-img">清理测评卡本地图 (review_cards/)</button>
+                  </div>
+                </div>
+
+                <!-- 组 2: 卡片维护 -->
+                <div class="ops-box">
+                  <div class="ops-box-title">综合卡片维护</div>
+                  <p class="ops-box-desc">控制全量/增量预构建任务，或按角色名即时强制重绘单张卡片。</p>
+                  <div class="ops-btn-list">
+                    <button class="btn btn-primary btn-sm" type="button" id="btn-ops-cards-inc">增量补全 / 重绘过期卡</button>
+                    <button class="btn btn-warn btn-sm" type="button" id="btn-ops-cards-force">强制全量重建全部卡片</button>
+                    <button class="btn btn-danger btn-sm" type="button" id="btn-ops-cards-stop" disabled>停止当前预构建任务</button>
+                  </div>
+                  <form class="inline-form compact ops-inline-form" id="form-ops-card-rebuild">
+                    <input
+                      class="input grow"
+                      type="text"
+                      id="input-ops-card-kw"
+                      placeholder="按角色名强制重绘单卡（如：若藻 / 水星野）"
+                      maxlength="64"
+                      autocomplete="off"
+                    />
+                    <button class="btn btn-primary btn-sm" type="submit" id="btn-ops-card-rebuild">重绘单卡</button>
+                  </form>
+                  <div class="result-box hidden" id="ops-card-result"></div>
+                </div>
+
+                <!-- 组 3: 数据流维护 -->
+                <div class="ops-box">
+                  <div class="ops-box-title">上游数据流维护</div>
+                  <p class="ops-box-desc">手工强制同步 SchaleDB、kivo.wiki、gamekee 测评卡，或对 arona.icu 执行脱敏连通自检。</p>
+                  <div class="ops-btn-list">
+                    <button class="btn btn-primary btn-sm" type="button" id="btn-ops-sync-all">强制刷新全部上游</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="btn-ops-sync-schale">刷新 SchaleDB</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="btn-ops-sync-kivo">同步 kivo.wiki</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="btn-ops-sync-review">刷新 gamekee 测评卡</button>
+                  </div>
+                  <div class="inline-form compact ops-inline-form">
+                    <select class="input" id="select-ops-arona-srv" aria-label="Arona 自检区服">
+                      <option value="1">国服（官服）</option>
+                      <option value="2">B服</option>
+                      <option value="3">日服</option>
+                      <option value="5">国际服</option>
+                      <option value="6">港澳台</option>
+                      <option value="7">韩服</option>
+                      <option value="8">亚服</option>
+                      <option value="9">北美服</option>
+                    </select>
+                    <button class="btn btn-primary btn-sm" type="button" id="btn-ops-arona-check">Arona 连通自检</button>
+                  </div>
+                </div>
+
+                <!-- 组 4: 字体维护 -->
+                <div class="ops-box">
+                  <div class="ops-box-title">T2I 字体维护</div>
+                  <p class="ops-box-desc">校验宿主机 CJK 字体字形完整性，缺字或方块时一键从加速镜像重新下载修复。</p>
+                  <div class="ops-btn-list">
+                    <button class="btn btn-ghost btn-sm" type="button" id="btn-ops-font-check">重新检测字体</button>
+                    <button class="btn btn-primary btn-sm" type="button" id="btn-ops-font-fix">强制下载 / 修复字体</button>
+                    <button class="btn btn-ghost btn-sm" type="button" id="btn-ops-goto-font">查看字体详情</button>
+                  </div>
+                  <div class="hint-text" id="ops-font-brief">字体状态：读取中…</div>
+                </div>
+              </div>
+
+              <!-- 运维操作结果实时日志 -->
+              <div class="ops-log-wrap">
+                <div class="subtable-head">
+                  <span class="subtable-title">实时运维操作日志（最近 50 条）</span>
+                  <span class="muted-text" id="ops-log-count">0 条记录</span>
+                </div>
+                <div class="ops-log-list" id="ops-log-list" aria-live="polite"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: 卡片库明细与调试 -->
+        <section class="tab-panel" id="tab-cards" role="tabpanel">
+          <div class="stack">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">SQLite 成品卡片索引库（cards_index.db）</h2>
+                  <p class="card-sub">后台按单角色 SHA-256 源数据指纹增量预拼接，命中后零计算毫秒级发图。</p>
+                </div>
+                <div class="inline-form compact">
+                  <span class="pill pill-brand" id="cards-schema-pill">排版 v2</span>
+                  <span class="pill" id="cards-running-pill">空闲</span>
+                </div>
+              </div>
+
+              <div class="progress-wrap">
+                <div class="progress-head">
+                  <span id="cards-progress-label">就绪进度：读取中…</span>
+                  <span class="mono" id="cards-progress-pct">0%</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" id="cards-progress-bar"></div>
+                </div>
+              </div>
+
+              <div class="kpi-grid">
+                <div class="kpi-card">
+                  <div class="kpi-label">已就绪 (ready)</div>
+                  <div class="kpi-val ok" id="kpi-cards-ready">—</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">待更新 (stale)</div>
+                  <div class="kpi-val warn" id="kpi-cards-stale">—</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">未生成 (missing)</div>
+                  <div class="kpi-val danger" id="kpi-cards-missing">—</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">成品图占用</div>
+                  <div class="kpi-val" id="kpi-cards-size">—</div>
+                </div>
+              </div>
+
+              <div class="meta-strip" id="cards-meta-strip">
+                <span id="cards-review-summary">含测评卡拼接：—</span>
+                <span id="cards-db-summary">SQLite 索引体积：—</span>
+                <span id="cards-assets-summary">图标素材缓存：—</span>
+                <span id="cards-timing-summary">最新渲染：— · 平均耗时：—</span>
+              </div>
+              <div class="meta-strip">
+                <span id="cards-earliest-summary">最早渲染：—</span>
+                <span id="cards-orphan-summary">孤儿成品图：—</span>
+                <span id="cards-lastrun-summary">上次预构建：—</span>
+              </div>
+
+              <div class="action-row">
+                <button class="btn btn-primary" type="button" id="btn-cards-incremental">增量预生成</button>
+                <button class="btn btn-warn" type="button" id="btn-cards-force">强制全量重绘</button>
+                <button class="btn btn-danger" type="button" id="btn-cards-stop" disabled>停止任务</button>
+                <button class="btn btn-ghost" type="button" id="btn-cards-refresh">刷新状态</button>
+              </div>
+              <div class="inline-note hidden" id="cards-notice"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">单角色卡片调试与强制重绘</h2>
+                  <p class="card-sub">输入任意学生名、官方绰号、自定义别名或角色 ID，查看编码、排版版本、渲染时间与耗时。</p>
+                </div>
+              </div>
+              <form class="inline-form" id="form-card-test">
+                <input
+                  class="input grow"
+                  type="text"
+                  id="input-card-keyword"
+                  placeholder="例如：若藻、水星野、爱丽丝（女仆）、10033"
+                  maxlength="64"
+                  autocomplete="off"
+                />
+                <label class="check-inline">
+                  <input type="checkbox" id="chk-card-force" checked />
+                  <span>强制重绘</span>
+                </label>
+                <button class="btn btn-primary" type="submit" id="btn-card-test">执行重绘</button>
+              </form>
+              <div class="result-box hidden" id="card-test-result"></div>
+            </div>
+
+            <div class="dual-grid">
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <h2 class="card-title">待更新 / 未生成角色明细</h2>
+                    <p class="card-sub" id="cards-pending-summary">当前无待处理角色</p>
+                  </div>
+                </div>
+                <div class="table-wrap compact-wrap">
+                  <table class="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>角色</th>
+                        <th>状态</th>
+                        <th>旧渲染时间</th>
+                        <th class="col-actions-sm">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="cards-pending-tbody">
+                      <tr><td colspan="4" class="muted-cell">读取中…</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <h2 class="card-title">最近渲染记录（Top 12）</h2>
+                    <p class="card-sub">按 SQLite `updated_at` 倒序展示最新成品图。</p>
+                  </div>
+                </div>
+                <div class="table-wrap compact-wrap">
+                  <table class="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>角色</th>
+                        <th>卡片编码</th>
+                        <th>渲染时间</th>
+                        <th>耗时 / 体积</th>
+                      </tr>
+                    </thead>
+                    <tbody id="cards-recent-tbody">
+                      <tr><td colspan="4" class="muted-cell">读取中…</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3: 功能与泛指令配置 -->
+        <section class="tab-panel" id="tab-settings" role="tabpanel">
+          <div id="settings-container" class="stack">
+            <div class="card empty-state">正在读取配置…</div>
+          </div>
+        </section>
+
+        <!-- Tab 4: 别名表 aliases.json 管理 -->
+        <section class="tab-panel" id="tab-aliases" role="tabpanel">
+          <div class="stack">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title" id="alias-form-title">新增自定义别名</h2>
+                  <p class="card-sub">写入 data/aliases.json 后立刻失效内存目录索引，无需重载插件即刻生效。</p>
+                </div>
+                <span class="pill pill-muted hidden" id="alias-editing-pill">正在编辑</span>
+              </div>
+
+              <form class="alias-form" id="form-alias">
+                <div class="field-col">
+                  <label class="field-label" for="input-alias-key">群内叫法 / 自定义别名</label>
+                  <input
+                    class="input"
+                    type="text"
+                    id="input-alias-key"
+                    placeholder="例如：藻哥、黑服大叔"
+                    maxlength="64"
+                    autocomplete="off"
+                  />
+                </div>
+                <div class="field-col">
+                  <label class="field-label" for="input-alias-target">指向学生（官方名 / 显示名 / 角色 ID）</label>
+                  <input
+                    class="input"
+                    type="text"
+                    id="input-alias-target"
+                    placeholder="例如：若藻、星野（泳装）、10033"
+                    maxlength="128"
+                    autocomplete="off"
+                  />
+                </div>
+                <div class="alias-form-actions">
+                  <button class="btn btn-primary" type="submit" id="btn-alias-submit">新增别名</button>
+                  <button class="btn btn-ghost hidden" type="button" id="btn-alias-cancel">取消编辑</button>
+                </div>
+              </form>
+
+              <div class="preview-box hidden" id="alias-preview"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">当前自定义别名列表</h2>
+                  <p class="card-sub" id="aliases-summary">读取中…</p>
+                </div>
+                <div class="inline-form compact">
+                  <input
+                    class="input"
+                    type="search"
+                    id="input-alias-filter"
+                    placeholder="筛选别名或学生名…"
+                    autocomplete="off"
+                  />
+                  <button class="btn btn-ghost" type="button" id="btn-aliases-refresh">刷新</button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>别名</th>
+                      <th>目标写法</th>
+                      <th>实时解析校验</th>
+                      <th class="col-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="aliases-tbody">
+                    <tr><td colspan="4" class="muted-cell">读取中…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 5: 字体与诊断 -->
+        <section class="tab-panel" id="tab-font" role="tabpanel">
+          <div class="stack">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">T2I 文本转图片字体管理</h2>
+                  <p class="card-sub">宿主机缺少完整 CJK 字体会导致文字转图片出现方块（□□□），可在此一键下载校验。</p>
+                </div>
+                <span class="pill" id="font-status-pill">检查中</span>
+              </div>
+
+              <div class="meta-strip">
+                <span id="font-mirror-info">当前下载加速前缀：默认内置镜像</span>
+                <span id="font-auto-info">启动自动补装：—</span>
+                <span id="font-size-info">总占用：—</span>
+              </div>
+
+              <div class="action-row">
+                <button class="btn btn-primary" type="button" id="btn-font-download">下载 / 修复字体</button>
+                <button class="btn btn-ghost" type="button" id="btn-font-refresh">刷新状态</button>
+                <button class="btn btn-ghost" type="button" id="btn-font-goto-mirror">配置加速镜像</button>
+              </div>
+
+              <div class="inline-note" id="font-summary">正在读取字体状态…</div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>目标文件</th>
+                      <th>字体族</th>
+                      <th>状态</th>
+                      <th>体积</th>
+                      <th>缺失字形</th>
+                    </tr>
+                  </thead>
+                  <tbody id="font-tbody">
+                    <tr><td colspan="5" class="muted-cell">读取中…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="log-box" id="font-log" aria-live="polite"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2 class="card-title">管理员运维审计日志流</h2>
+                  <p class="card-sub">展示本次进程运行期间的全部面板维护操作与结果（已自动脱敏）。</p>
+                </div>
+                <button class="btn btn-ghost btn-sm" type="button" id="btn-diag-refresh">同步日志</button>
+              </div>
+              <div class="table-wrap compact-wrap">
+                <table class="data-table compact-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>级别</th>
+                      <th>动作</th>
+                      <th>摘要</th>
+                    </tr>
+                  </thead>
+                  <tbody id="diag-log-tbody">
+                    <tr><td colspan="4" class="muted-cell">暂无操作日志</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 底部吸顶未保存提示条 -->
+      <div class="savebar hidden" id="savebar" role="region" aria-label="未保存更改">
+        <div class="savebar-info">
+          <span class="dot-warn"></span>
+          <span id="savebar-text">有未保存的设置更改</span>
+        </div>
+        <div class="savebar-actions">
+          <button class="btn btn-ghost" type="button" id="btn-revert-settings">还原更改</button>
+          <button class="btn btn-primary" type="button" id="btn-save-bar">立即保存 (Ctrl+S)</button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Toast 通知栈 -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <!-- 二次确认弹窗 -->
+  <div class="modal-backdrop hidden" id="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <h3 class="modal-title" id="modal-title">确认操作</h3>
+      <p class="modal-body" id="modal-body"></p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" type="button" id="modal-cancel">取消</button>
+        <button class="btn btn-primary" type="button" id="modal-confirm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script defer src="./app.js"></script>
+</body>
+</html>

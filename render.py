@@ -19,20 +19,43 @@ ATTRIBUTION_SCHALE = "数据来源：SchaleDB https://schaledb.com"
 # ------------------------------------------------------------------ 用法与提示
 def main_help() -> str:
     return (
-        "用法：/ba <角色> [槽位] [等级]（也支持免斜杠直接问，如「若藻面板」「借水星野」）\n"
-        "例：/ba 若藻          查看全部技能\n"
-        "     /ba 若藻 ns       普通技能各等级数值（也支持英文带空格如 Swimsuit Hoshino ex）\n"
-        "     /ba 卡片 若藻      高清综合卡片图（直接发角色名也能出图）\n"
-        "     /ba 面板 若藻      局外 + 局内面板（可写 /ba 局外面板、/ba 局内面板）\n"
-        "     /ba 测评 若藻      测评卡（强度/就业/抽取建议）\n"
-        "     /ba 总力战 [区服]  当期总力战档线、各难度人数与榜首配队\n"
-        "     /ba 大决战 [区服]  大决战档线与榜首配队（支持期数/档位如 22 二档）\n"
-        "     /ba 借 若藻 5星    查助战好友码（/ba 下页 翻页）\n"
-        "     /ba 查玩家 <好友码> [区服]   查玩家档案/助战（/ba 刷新好友码 强制刷新）\n"
-        "     /ba 档案|礼物|材料|碎片|召唤物 <角色>  角色养成与羁绊\n"
-        "     /ba 生日 | /ba boss <名> | /ba 日程 [区服] | /ba 筛选 <条件> | /ba 对比 <A> <B>\n"
-        "     /ba 攻略 国服 大决战 大蛇   搜 B 站作业视频"
+        "用法：/ba <角色> [槽位] [等级] 或 /ba <子指令>（也支持免斜杠直接问，如「若藻面板」「借水星野」）\n"
+        "【查询指令（所有人可用）】\n"
+        "  /ba 技能 <角色> [槽位] [等级]   技能概览或逐级数值（可省略「技能」，如 /ba 若藻 ns）\n"
+        "  /ba 卡片 <角色> [重绘]          高清综合卡片长图（直接发角色名也能出图）\n"
+        "  /ba 面板 <角色> [练度参数]      局外 + 局内面板（支持 /ba 局外面板、/ba 局内面板）\n"
+        "  /ba 测评 <角色>                 角色测评卡（强度/就业/抽取建议）\n"
+        "  /ba 档案|礼物|材料|碎片|召唤物 <角色>  角色养成与羁绊\n"
+        "  /ba 生日 [天数]                 近期过生日学生列表（默认 14 天）\n"
+        "  /ba 总力战 [区服] [期数] [档位]  当期总力战档线、各难度人数与榜首配队\n"
+        "  /ba 大决战 [区服] [期数] [档位]  大决战档线与榜首配队（支持期数/档位如 22 二档）\n"
+        "  /ba 借 <学生> [区服] [玩法] [练度]  查助战好友码（/ba 下页 / /ba 上页 翻页）\n"
+        "  /ba 查玩家 <好友码> [区服]      查玩家档案/助战（/ba 刷新好友码 强制刷新）\n"
+        "  /ba boss <名> | /ba 日程 [区服] | /ba 筛选 <条件> | /ba 对比 <A> <B>\n"
+        "  /ba 攻略 <关键词>               搜 B 站作业视频\n"
+        "【维护指令（仅管理员可用）】\n"
+        "  /ba 字体 [修复]                 检查或下载修复 CJK 字体\n"
+        "  /ba 卡片状态                    查看 SQLite 综合卡片库就绪进度、排版版本与磁盘占用\n"
+        "  /ba 卡片预生成 [强制|停止]       触发增量/全量卡片预构建或停止任务\n"
+        "  /ba 卡片重绘 <角色>             强制重绘单张角色综合卡片并更新索引\n"
+        "  /ba 刷新数据 [缓存|强制]        刷新上游数据源并清理内存缓存\n"
+        "  /ba 清缓存 [内存|查询|会话|素材|测评图|全部]  按分类清理内存或磁盘素材缓存"
     )
+
+
+def skill_usage() -> str:
+    return (
+        "用法：/ba 技能 <角色> [槽位] [等级]（也可省略「技能」直接发 /ba 若藻 ns）\n"
+        "例：/ba 技能 若藻\n"
+        "    /ba 技能 若藻 ns\n"
+        "    /ba Swimsuit Hoshino ex 5"
+    )
+
+
+def admin_only(action: str = "") -> str:
+    if action:
+        return f"该维护指令（{action}）仅限管理员使用。"
+    return "该维护指令仅限管理员使用。"
 
 
 def stats_usage() -> str:
@@ -465,16 +488,16 @@ def total_assault_summary(result: dict, name_of: Callable[[object], str]) -> str
 def player_usage() -> str:
     return (
         "用法：/ba 查玩家 <好友码> [区服]\n"
-        "例：/ba 查玩家 abcd123   /ba 查玩家 abcd123 B服\n"
-        "好友码为字母数字串（如 7 位 abcd123），不支持昵称查询；默认国服。"
+        "例：/ba 查玩家 abcd123   /ba 查玩家 p6xq9v2 B服\n"
+        "好友码为字母数字串（如 7 位 abcd123），不支持昵称查询；默认国服（官服与 B服自动合并识别）。"
     )
 
 
 def refresh_usage() -> str:
     return (
         "用法：/ba 刷新好友码 <好友码> [区服]\n"
-        "例：/ba 刷新好友码 abcd123   /ba 刷新好友码 abcd123 官服\n"
-        "强制向什亭之匣刷新该好友码的最新档案与助战位。"
+        "例：/ba 刷新好友码 abcd123   /ba 刷新好友码 p6xq9v2 B服\n"
+        "强制向什亭之匣刷新该好友码的最新档案与助战位（官服与 B服自动合并识别）。"
     )
 
 
@@ -485,10 +508,10 @@ def player_detail(
     refreshed: bool = False,
     rank_res: dict | None = None,
 ) -> str:
-    """渲染玩家档案、助战位及排名信息。"""
-    srv = res.get("server") or (rank_res or {}).get("server") or "国服"
-    code = res.get("friend_code") or (rank_res or {}).get("friend_code") or "?"
+    """渲染玩家档案、助战位及排名/总力战历史信息。"""
     prof = res.get("profile") or (rank_res or {}).get("profile") or {}
+    srv = res.get("server") or prof.get("server") or (rank_res or {}).get("server") or "国服"
+    code = res.get("friend_code") or (rank_res or {}).get("friend_code") or "?"
     tag = "（已强制刷新）" if (refreshed or res.get("refreshed")) else ""
     nick = prof.get("nickname") or "未知昵称"
     lv = prof.get("level")
@@ -541,6 +564,20 @@ def player_detail(
             echelon = f"[{a['echelon_label']}] " if a.get("echelon_label") else ""
             lines.append(f"  · {echelon}{sname}  {' '.join(bits)}")
 
+    raid_history = res.get("raid_history") or []
+    if isinstance(raid_history, list) and raid_history:
+        lines.append("【近期总力战】")
+        for item in raid_history[:3]:
+            if not isinstance(item, dict):
+                continue
+            s_no = item.get("season")
+            rk = item.get("rank")
+            sc = item.get("score")
+            hd = item.get("hard")
+            prefix = f"  S{s_no}：" if s_no is not None else "  · "
+            extra = f" [{hd}]" if hd else ""
+            lines.append(f"{prefix}#{_fmt_int(rk)}（{_fmt_int(sc)}）{extra}")
+
     rank_data = (rank_res or {}).get("data")
     if isinstance(rank_data, dict) and rank_data:
         r_bits = []
@@ -572,13 +609,34 @@ def player_detail(
 # ------------------------------------------------------------------ 综合卡片
 def card_usage() -> str:
     return (
-        "用法：/ba 卡片 <角色> [重绘]  |  /ba 卡片 状态  |  /ba 卡片 预生成\n"
+        "用法：/ba 卡片 <角色>\n"
         "例：/ba 卡片 若藻   /ba 图鉴 爱丽丝（临战）\n"
-        "会生成一张高清综合卡片长图（含测评卡、养成材料、装备设计图、完整技能、专武、礼物、家具等）。"
+        "会生成一张高清综合卡片长图（含测评卡、养成材料、装备设计图、完整技能、专武、礼物、家具等）。\n"
+        "管理员维护：/ba 卡片状态  |  /ba 卡片预生成 [强制|停止]  |  /ba 卡片重绘 <角色>"
     )
 
 
+def card_rebuild_usage() -> str:
+    return (
+        "用法：/ba 卡片重绘 <角色>\n"
+        "例：/ba 卡片重绘 若藻   /ba 卡片重绘 水星野\n"
+        "强制忽略已有缓存重绘单张综合卡片长图并刷新 SQLite 索引（仅管理员可用）。"
+    )
+
+
+def card_rebuild_caption(res: dict) -> str:
+    name = res.get("name") or "目标角色"
+    code = res.get("card_code") or "-"
+    ver = res.get("schema_version")
+    ver_s = f" · 排版 v{ver}" if ver else ""
+    ms = int(res.get("elapsed_ms") or 0)
+    rev = " · 含测评卡" if res.get("has_review") else ""
+    return f"已强制重绘「{name}」综合卡片（编码 {code}{ver_s}{rev} · 耗时 {ms}ms）"
+
+
 def card_store_status(res: dict) -> str:
+    import time as _time
+
     total = int(res.get("total_students") or 0)
     ready = int(res.get("ready") or 0)
     stale = int(res.get("stale") or 0)
@@ -587,14 +645,37 @@ def card_store_status(res: dict) -> str:
     size_mb = res.get("total_size_mb", 0.0)
     running = bool(res.get("running"))
     rev_txt = f"（含测评卡拼接 {int(with_rev)} 张）" if with_rev is not None else ""
+    ver = res.get("schema_version")
+    ver_txt = f" · 排版 v{ver}" if ver else ""
     lines = [
-        f"综合卡片预生成状态（{'后台构建中…' if running else '空闲'}）",
+        f"综合卡片预生成状态（{'后台构建中…' if running else '空闲'}{ver_txt}）",
         f"· 已就绪：{ready} / {total} 名学生{rev_txt}",
         f"· 待更新（上游有变动）：{stale} 名   未生成：{missing} 名",
-        f"· 磁盘占用：{size_mb} MB",
+        f"· 磁盘占用：成品图 {size_mb} MB",
     ]
+    assets_mb = res.get("assets_size_mb")
+    db_mb = res.get("db_size_mb")
+    extra_disk = []
+    if assets_mb is not None:
+        extra_disk.append(f"图标素材 {assets_mb} MB")
+    if db_mb is not None:
+        extra_disk.append(f"SQLite 索引 {db_mb} MB")
+    if extra_disk:
+        lines[-1] += "（" + " · ".join(extra_disk) + "）"
+    latest_ts = res.get("latest_rendered_ts")
+    avg_ms = res.get("avg_render_ms")
+    timing_bits = []
+    if latest_ts:
+        try:
+            timing_bits.append("最新渲染 " + _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(float(latest_ts))))
+        except Exception:  # noqa: BLE001
+            pass
+    if avg_ms:
+        timing_bits.append(f"平均耗时 {int(avg_ms)} ms")
+    if timing_bits:
+        lines.append("· 渲染统计：" + " · ".join(timing_bits))
     if stale or missing:
-        lines.append("发 /ba 卡片 预生成 可立即触发增量预构建；直接查任意角色也会实时生成并入库。")
+        lines.append("管理员发 /ba 卡片预生成 可立即触发增量预构建（也可在插件独立监控运维面板操作）；直接查任意角色也会实时生成并入库。")
     return "\n".join(lines)
 
 
@@ -754,7 +835,74 @@ def font_report(res: dict) -> str:
         lines.append(f"  ✗ {e}")
     if not ok:
         lines.append("")
-        lines.append("修复：插件页 →「字体」→ 点「下载 / 修复字体」；或再发一次 /ba 字体 修复")
+        lines.append("修复：插件独立设置面板 →「字体管理」→ 点「下载 / 修复字体」；或管理员发 /ba 字体 修复")
+    return "\n".join(lines)
+
+
+def cache_clear_usage() -> str:
+    return (
+        "用法：/ba 清缓存 [内存|查询|会话|素材|测评图|全部]\n"
+        "  默认（无参数）/ 内存：清理全部进程内热缓存（SchaleDB/kivo/目录/Arona/B站/卡片引擎/会话）\n"
+        "  查询：仅清理 Arona 与 B 站查询缓存\n"
+        "  会话：仅清理活跃翻页与助战追问会话\n"
+        "  素材：清理卡片图标素材磁盘缓存（card_assets/，下次重绘按需重下）\n"
+        "  测评图：清理测评卡本地图片缓存（review_cards/，不删索引）\n"
+        "  全部：执行上述全部清理（绝不触碰成品卡片库、别名表与任何凭据）"
+    )
+
+
+def cache_clear_report(res: dict) -> str:
+    """渲染管理员 /ba 清缓存 的执行结果。"""
+    target = str(res.get("target") or "memory")
+    label = str(res.get("label") or "缓存")
+    cleared = res.get("cleared_caches") or []
+    entries = int(res.get("cleared_entries") or 0)
+    deleted = int(res.get("deleted_files") or 0)
+    freed_mb = float(res.get("freed_mb") or 0.0)
+    lines = [f"缓存维护结果（{label}）："]
+    if target in ("memory", "query", "sessions", "all"):
+        if cleared:
+            lines.append("· 已清理内存缓存：" + "、".join(str(x) for x in cleared) + f"（共释放 {entries} 条）")
+        else:
+            lines.append(f"· 已清理内存缓存（共释放 {entries} 条）")
+    if target in ("card_assets", "review_images", "all"):
+        lines.append(f"· 已清理磁盘缓存文件：{deleted} 个（释放 {freed_mb} MB）")
+    lines.append("· 仅执行缓存清理，未主动请求上游网络。")
+    return "\n".join(lines)
+
+
+def refresh_data_report(res: dict) -> str:
+    """渲染管理员 /ba 刷新数据 的执行结果。"""
+    cache_only = bool(res.get("cache_only"))
+    lines = ["数据与缓存维护结果："]
+    cleared = res.get("cleared_caches") or []
+    if cleared:
+        lines.append("· 已清理内存缓存：" + "、".join(str(x) for x in cleared))
+    if cache_only:
+        lines.append("· 仅执行缓存清理，未主动请求上游网络。")
+        return "\n".join(lines)
+
+    schale = res.get("schaledb") or {}
+    if schale.get("ok"):
+        status = "检测到上游更新并已同步" if schale.get("changed") else "上游无变化（沿用本地缓存）"
+        lines.append(f"· SchaleDB：{status}")
+    elif schale.get("error"):
+        lines.append(f"· SchaleDB：检查失败（{schale['error']}）")
+
+    kivo = res.get("kivo") or {}
+    if kivo.get("started"):
+        lines.append("· kivo 译名库：已排入后台同步任务")
+    elif kivo.get("note"):
+        lines.append(f"· kivo 译名库：{kivo['note']}")
+
+    review = res.get("review") or {}
+    if review.get("started"):
+        lines.append("· gamekee 测评卡：已排入后台同步任务")
+    elif review.get("note"):
+        lines.append(f"· gamekee 测评卡：{review['note']}")
+
+    if res.get("card_prebuild_started"):
+        lines.append("· 综合卡片库：已触发后台增量预构建")
     return "\n".join(lines)
 
 

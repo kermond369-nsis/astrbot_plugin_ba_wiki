@@ -498,3 +498,124 @@ def local_image(data_dir: str | None, url: str, force: bool = False) -> str | No
 def available(data_dir: str | None = None) -> int:
     """索引里有多少张卡（给 /ba 测评 的空状态提示用）。"""
     return len((_load_index(_dir(data_dir)).get("entries") or {}))
+
+
+def image_dir(data_dir: str | None = None) -> str:
+    return os.path.join(_dir(data_dir), IMAGE_DIR)
+
+
+def telemetry(data_dir: str | None = None) -> dict:
+    """只读采集 gamekee 测评卡索引、角评版本分布、7 天刷新周期与本地图片缓存统计（零网络）。"""
+    d = _dir(data_dir)
+    idx_p = index_path(d)
+    now = time.time()
+    exists = os.path.isfile(idx_p)
+    idx_bytes = 0
+    updated_ts = 0.0
+    card_count = 0
+    article_count = 0
+    version_counts: dict[str, int] = {}
+
+    if exists:
+        try:
+            st = os.stat(idx_p)
+            idx_bytes = int(st.st_size)
+            mtime_ts = float(st.st_mtime)
+        except OSError:
+            mtime_ts = 0.0
+        idx = _load_index(d)
+        entries = idx.get("entries") if isinstance(idx, dict) else None
+        articles = idx.get("articles") if isinstance(idx, dict) else None
+        if isinstance(entries, dict):
+            card_count = len(entries)
+            for item in entries.values():
+                if not isinstance(item, dict):
+                    continue
+                ver = item.get("version")
+                if isinstance(ver, (int, float)) and ver > 0:
+                    vkey = f"{float(ver):.1f}"
+                else:
+                    vkey = "未知"
+                version_counts[vkey] = version_counts.get(vkey, 0) + 1
+        if isinstance(articles, list):
+            article_count = len(articles)
+        try:
+            updated_ts = float((idx.get("updated") if isinstance(idx, dict) else 0) or mtime_ts)
+        except (TypeError, ValueError):
+            updated_ts = mtime_ts
+
+    # 按版本号降序排列（如 8.1 -> 8.0）
+    def _ver_sort(kv: tuple[str, int]) -> tuple[int, float, str]:
+        try:
+            return (0, -float(kv[0]), kv[0])
+        except ValueError:
+            return (1, 0.0, kv[0])
+
+    version_dist = dict(sorted(version_counts.items(), key=_ver_sort))
+
+    img_d = image_dir(d)
+    cached_image_count = 0
+    cached_image_bytes = 0
+    if os.path.isdir(img_d):
+        try:
+            for fn in os.listdir(img_d):
+                fp = os.path.join(img_d, fn)
+                if os.path.isfile(fp) and fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    try:
+                        cached_image_bytes += os.path.getsize(fp)
+                        cached_image_count += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    next_refresh_ts = (updated_ts + CACHE_TTL) if updated_ts > 0 else 0.0
+    expires_in_s = max(0, int(next_refresh_ts - now)) if next_refresh_ts > 0 else 0
+    expired = bool(next_refresh_ts > 0 and now >= next_refresh_ts)
+
+    return {
+        "exists": exists,
+        "ready": card_count > 0,
+        "card_count": card_count,
+        "article_count": article_count,
+        "version_dist": version_dist,
+        "updated_ts": updated_ts,
+        "ttl_s": int(CACHE_TTL),
+        "next_refresh_ts": next_refresh_ts,
+        "expires_in_s": expires_in_s,
+        "expired": expired,
+        "index_size_bytes": idx_bytes,
+        "index_size_kb": round(idx_bytes / 1024, 1),
+        "cached_image_count": cached_image_count,
+        "cached_image_bytes": cached_image_bytes,
+        "cached_image_size_mb": round(cached_image_bytes / (1024 * 1024), 2),
+    }
+
+
+def clear_image_cache(data_dir: str | None = None) -> dict:
+    """安全清理 review_cards/ 本地图片缓存（绝不删除 review_cards.json 或其他目录文件）。"""
+    img_d = os.path.abspath(image_dir(data_dir))
+    deleted = 0
+    freed = 0
+    if os.path.isdir(img_d):
+        try:
+            for fn in os.listdir(img_d):
+                if not fn.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".part")):
+                    continue
+                fp = os.path.abspath(os.path.join(img_d, fn))
+                if os.path.dirname(fp) != img_d or not os.path.isfile(fp):
+                    continue
+                try:
+                    sz = os.path.getsize(fp)
+                    os.remove(fp)
+                    deleted += 1
+                    freed += sz
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return {
+        "deleted_files": deleted,
+        "freed_bytes": freed,
+        "freed_mb": round(freed / (1024 * 1024), 2),
+    }

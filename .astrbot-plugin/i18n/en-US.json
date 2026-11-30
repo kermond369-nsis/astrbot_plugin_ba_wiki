@@ -1,0 +1,19 @@
+{
+  "metadata": {
+    "display_name": "Blue Archive Wiki",
+    "short_desc": "BA Student Cards + Dual Stats + Raids + Assists + Ops Console",
+    "desc": "All-in-one Blue Archive plugin for AstrBot with prebuilt HD student cards, dual lobby/battle stats, Total/Grand Assault rankings, assist & friend lookup, telemetry dashboard, and admin operations console."
+  },
+  "views": {
+    "settings": {
+      "title": "Blue Archive Wiki",
+      "description": "System telemetry overview, data source refresh schedules, cache governance, card store ops, settings and aliases console."
+    }
+  },
+  "pages": {
+    "settings": {
+      "title": "Blue Archive Wiki",
+      "description": "System telemetry overview, data source refresh schedules, cache governance, card store ops, settings and aliases console."
+    }
+  }
+}

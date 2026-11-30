@@ -265,6 +265,48 @@ def invalidate(data_dir: str) -> None:
     _CACHE.pop(str(data_dir), None)
 
 
+def clear_cache() -> int:
+    """清空全部数据目录的名称索引内存缓存，返回清理条目数。"""
+    n = len(_CACHE)
+    _CACHE.clear()
+    return n
+
+
+def cache_stats(data_dir: str | None = None) -> dict:
+    """返回目录名称索引的内存缓存统计（只读，含剩余 TTL）。"""
+    now = time.time()
+    active_entries = 0
+    for ts, _bundle in list(_CACHE.values()):
+        if now - ts < _CACHE_TTL:
+            active_entries += 1
+
+    cached = False
+    age_s = 0
+    remaining_ttl_s = 0
+    index_keys = 0
+    student_count = 0
+    if data_dir is not None:
+        hit = _CACHE.get(str(data_dir))
+        if hit and now - hit[0] < _CACHE_TTL:
+            cached = True
+            age_s = max(0, int(now - hit[0]))
+            remaining_ttl_s = max(0, int(_CACHE_TTL - (now - hit[0])))
+            bundle = hit[1] if isinstance(hit[1], dict) else {}
+            index_keys = len(bundle.get("index") or {})
+            student_count = len(bundle.get("students") or {})
+
+    return {
+        "entries": active_entries,
+        "total_entries": len(_CACHE),
+        "ttl_s": int(_CACHE_TTL),
+        "cached": cached,
+        "age_s": age_s,
+        "remaining_ttl_s": remaining_ttl_s,
+        "index_keys": index_keys,
+        "student_count": student_count,
+    }
+
+
 def load_all(data_dir: str) -> dict:
     """一次性拿到 students / names / profiles / index / 形态词，带 5 分钟内存缓存。"""
     key = str(data_dir)

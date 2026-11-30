@@ -54,10 +54,71 @@ def _file_sig(path: str) -> tuple[int, int] | None:
         return None
 
 
-def clear_cache() -> None:
-    """清空进程内缓存（测试或强制重载用）。"""
+def clear_cache() -> int:
+    """清空进程内缓存（测试或强制重载用），返回清理条目数。"""
     with _MEM_LOCK:
+        n = len(_MEM_CACHE)
         _MEM_CACHE.clear()
+        return n
+
+
+def cache_stats() -> dict:
+    """返回 kivo 进程内缓存统计（只读）。"""
+    with _MEM_LOCK:
+        entries = len(_MEM_CACHE)
+    return {"entries": entries}
+
+
+def telemetry(data_dir: str | None = None) -> dict:
+    """只读采集 kivo.wiki 缓存规模、覆盖度与 24h 刷新倒计时（零网络）。"""
+    dir_path = _resolve(data_dir)
+    path = os.path.join(dir_path, CACHE_FILE)
+    sig = _file_sig(path)
+    exists = sig is not None
+    size_bytes = int(sig[1]) if sig is not None else 0
+    mtime_ts = float(sig[0] / 1e9) if sig is not None else 0.0
+    now = time.time()
+
+    record_count = 0
+    schale_id_covered = 0
+    fetched_ts = 0.0
+    if exists:
+        cache = _load_cache(dir_path)
+        recs = cache.get("records") if isinstance(cache, dict) else None
+        if isinstance(recs, list):
+            record_count = len(recs)
+            covered: set[str] = set()
+            for rec in recs:
+                if not isinstance(rec, dict):
+                    continue
+                for ch in rec.get("character_datas") or []:
+                    if isinstance(ch, dict) and ch.get("character_id"):
+                        covered.add(str(ch["character_id"]))
+            schale_id_covered = len(covered)
+        try:
+            fetched_ts = float((cache.get("fetched_at") if isinstance(cache, dict) else 0.0) or mtime_ts)
+        except (TypeError, ValueError):
+            fetched_ts = mtime_ts
+
+    next_refresh_ts = (fetched_ts + CACHE_TTL) if fetched_ts > 0 else 0.0
+    expires_in_s = max(0, int(next_refresh_ts - now)) if next_refresh_ts > 0 else 0
+    expired = bool(next_refresh_ts > 0 and now >= next_refresh_ts)
+
+    return {
+        "exists": exists,
+        "ready": record_count > 0,
+        "record_count": record_count,
+        "schale_id_covered": schale_id_covered,
+        "fetched_ts": fetched_ts,
+        "ttl_s": int(CACHE_TTL),
+        "next_refresh_ts": next_refresh_ts,
+        "expires_in_s": expires_in_s,
+        "expired": expired,
+        "file_size_bytes": size_bytes,
+        "file_size_kb": round(size_bytes / 1024, 1),
+        "file_size_mb": round(size_bytes / (1024 * 1024), 2),
+        "mem_cache_entries": cache_stats()["entries"],
+    }
 
 
 # ------------------------------------------------------------------ 目录

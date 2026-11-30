@@ -500,6 +500,132 @@ def prebuilt_dir(data_dir: str) -> str:
     return os.path.join(str(data_dir), PREBUILT_DIR)
 
 
+def assets_dir(data_dir: str) -> str:
+    return os.path.join(str(data_dir), ASSETS_DIR)
+
+
+def cache_stats() -> dict:
+    """返回卡片渲染引擎进程内缓存统计（只读）。"""
+    with _META_LOCK:
+        json_n = len(_JSON_MEM)
+        derived_n = len(_DERIVED_CTX_MEM)
+        font_path_n = len(_FONT_PATH_CACHE)
+        font_sym_n = len(_FONT_MISSING_SYM)
+        failed_n = len(_FAILED_URLS)
+    return {
+        "total": json_n + derived_n + font_path_n + font_sym_n + failed_n,
+        "json_mem": json_n,
+        "derived_ctx": derived_n,
+        "font_path": font_path_n,
+        "font_sym": font_sym_n,
+        "failed_urls": failed_n,
+    }
+
+
+def clear_cache() -> dict:
+    """清空卡片渲染引擎进程内缓存（不含成品图或磁盘素材），返回清理明细。"""
+    with _META_LOCK:
+        details = {
+            "json_mem": len(_JSON_MEM),
+            "derived_ctx": len(_DERIVED_CTX_MEM),
+            "font_path": len(_FONT_PATH_CACHE),
+            "font_sym": len(_FONT_MISSING_SYM),
+            "failed_urls": len(_FAILED_URLS),
+        }
+        _JSON_MEM.clear()
+        _DERIVED_CTX_MEM.clear()
+        _FONT_PATH_CACHE.clear()
+        _FONT_MISSING_SYM.clear()
+        _FAILED_URLS.clear()
+    return {"cleared": sum(details.values()), "details": details}
+
+
+def clear_assets_cache(data_dir: str) -> dict:
+    """安全清理 card_assets/ 图标素材缓存（绝不删除成品图、索引库或凭据文件）。"""
+    root = os.path.abspath(assets_dir(data_dir))
+    deleted = 0
+    freed = 0
+    if os.path.isdir(root):
+        for cur_dir, _subdirs, files in os.walk(root, topdown=False):
+            cur_abs = os.path.abspath(cur_dir)
+            if cur_abs != root and not cur_abs.startswith(root + os.sep):
+                continue
+            for fn in files:
+                fp = os.path.abspath(os.path.join(cur_abs, fn))
+                if not fp.startswith(root + os.sep) or not os.path.isfile(fp):
+                    continue
+                try:
+                    sz = os.path.getsize(fp)
+                    os.remove(fp)
+                    deleted += 1
+                    freed += sz
+                except OSError:
+                    pass
+            if cur_abs != root:
+                try:
+                    os.rmdir(cur_abs)
+                except OSError:
+                    pass
+    with _META_LOCK:
+        _FAILED_URLS.clear()
+    return {
+        "deleted_files": deleted,
+        "freed_bytes": freed,
+        "freed_mb": round(freed / (1024 * 1024), 2),
+    }
+
+
+def _scan_dir_files(root: str, *, suffix: str = "") -> tuple[int, int]:
+    """统计目录内文件数量与总字节数（可选按后缀过滤）。"""
+    if not os.path.isdir(root):
+        return 0, 0
+    count = 0
+    total_bytes = 0
+    for cur_dir, _subdirs, files in os.walk(root):
+        for fn in files:
+            if suffix and not fn.lower().endswith(suffix):
+                continue
+            fp = os.path.join(cur_dir, fn)
+            try:
+                total_bytes += os.path.getsize(fp)
+                count += 1
+            except OSError:
+                pass
+    return count, total_bytes
+
+
+def _db_total_bytes(data_dir: str) -> int:
+    base = db_path(data_dir)
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = base + suffix
+        if os.path.isfile(p):
+            try:
+                total += os.path.getsize(p)
+            except OSError:
+                pass
+    return total
+
+
+def _all_referenced_basenames(data_dir: str) -> set[str]:
+    if not os.path.isfile(db_path(data_dir)):
+        return set()
+    try:
+        _ensure_schema(data_dir)
+        conn = _open_db(data_dir)
+        try:
+            cur = conn.execute("SELECT image_path FROM student_cards")
+            return {
+                os.path.basename(str(r["image_path"]))
+                for r in cur.fetchall()
+                if r["image_path"]
+            }
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def _open_db(data_dir: str, *, write: bool = False) -> sqlite3.Connection:
     if write:
         os.makedirs(str(data_dir), exist_ok=True)
@@ -2549,6 +2675,7 @@ def _build_and_store_one(data_dir: str, sid: str, display: str, *,
 
     fsize = os.path.getsize(dest)
     render_ms = max(1, int((time.perf_counter() - t0) * 1000))
+    rendered_ts = time.time()
     old_path = _upsert_card_row(
         data_dir,
         student_id=sid,
@@ -2575,11 +2702,13 @@ def _build_and_store_one(data_dir: str, sid: str, display: str, *,
         "name": display_final,
         "card_code": card_code,
         "source_hash": source_hash,
+        "schema_version": str(CARD_SCHEMA_VERSION),
         "image_path": dest,
         "has_review": has_rev,
         "review_version": rev_ver,
         "file_size": fsize,
         "render_ms": render_ms,
+        "updated_at": rendered_ts,
         "attribution": attribution,
     }
 
@@ -2694,6 +2823,8 @@ def render_student_card(data_dir: str, keyword: str, *, font_dir: str = "",
                     "name": str((ctx["profiles"].get(sid) or {}).get("display") or display),
                     "card_code": ready["card_code"],
                     "source_hash": ready["source_hash"],
+                    "schema_version": str(CARD_SCHEMA_VERSION),
+                    "rendered_ts": float(ready.get("updated_at") or 0.0),
                     "image_path": ready["image_path"],
                     "cached": True,
                     "has_review": has_rev,
@@ -2712,6 +2843,8 @@ def render_student_card(data_dir: str, keyword: str, *, font_dir: str = "",
             "name": built["name"],
             "card_code": built["card_code"],
             "source_hash": built["source_hash"],
+            "schema_version": str(CARD_SCHEMA_VERSION),
+            "rendered_ts": float(built.get("updated_at") or time.time()),
             "image_path": built["image_path"],
             "cached": False,
             "has_review": built["has_review"],
@@ -2832,41 +2965,95 @@ def prebuild_all(data_dir: str, *, font_dir: str = "", include_review: bool = Tr
     }
 
 
-def card_store_status(data_dir: str, *, include_review: bool = True) -> dict:
-    """查询成品卡片索引库状态（零网络，供 /ba 卡片 状态 使用）。
+def card_store_status(
+    data_dir: str,
+    *,
+    include_review: bool = True,
+    detail_limit: int = 80,
+) -> dict:
+    """查询成品卡片索引库状态（零网络，供 /ba 卡片状态 与监视面板使用）。
 
-    返回：{ok, total_students, ready, stale, missing, with_review, include_review,
-           db_path, prebuilt_dir, total_size_mb}
+    返回完整指标：ready/stale/missing、排版版本 CARD_SCHEMA_VERSION、最新/最早渲染时间、
+    平均/最小/最大渲染耗时、成品图/素材图/SQLite 体积与孤儿文件数、stale/missing/recent 明细。
     """
     ctx = _build_shared_ctx(data_dir, include_review=include_review)
     students = ctx["students"]
+    profiles = ctx["profiles"]
     existing = _load_all_db_rows(data_dir, include_review=include_review)
 
     ready = 0
     stale = 0
     missing = 0
     with_review = 0
+    stale_items: list[dict] = []
+    missing_items: list[dict] = []
+    ready_rows: list[tuple[float, dict]] = []
+    cap = max(0, int(detail_limit or 0))
 
-    for sid in students:
+    render_times: list[int] = []
+    updated_timestamps: list[float] = []
+
+    for sid in sorted(students.keys(), key=lambda x: str(x)):
         sid_s = str(sid)
+        disp = str((profiles.get(sid_s) or {}).get("display") or sid_s)
         prev = existing.get(sid_s)
         if prev is None:
             missing += 1
+            if len(missing_items) < cap:
+                missing_items.append({"id": sid_s, "name": disp})
             continue
+        if prev.get("updated_at"):
+            updated_timestamps.append(float(prev["updated_at"]))
+        if prev.get("render_ms") and int(prev["render_ms"]) > 0:
+            render_times.append(int(prev["render_ms"]))
         cur_hash = compute_source_hash(data_dir, sid_s, include_review=include_review, ctx=ctx)
         if prev["source_hash"] == cur_hash:
             ready += 1
             if prev["has_review"]:
                 with_review += 1
+            ready_rows.append(
+                (
+                    float(prev.get("updated_at") or 0.0),
+                    {
+                        "id": sid_s,
+                        "name": disp,
+                        "card_code": prev["card_code"],
+                        "updated_ts": float(prev.get("updated_at") or 0.0),
+                        "render_ms": int(prev.get("render_ms") or 0),
+                        "file_size_kb": round(int(prev.get("file_size") or 0) / 1024, 1),
+                        "has_review": bool(prev["has_review"]),
+                    },
+                )
+            )
         else:
             stale += 1
+            if len(stale_items) < cap:
+                stale_items.append(
+                    {
+                        "id": sid_s,
+                        "name": disp,
+                        "card_code": prev["card_code"],
+                        "updated_ts": float(prev.get("updated_at") or 0.0),
+                        "render_ms": int(prev.get("render_ms") or 0),
+                        "has_review": bool(prev["has_review"]),
+                    }
+                )
+
+    ready_rows.sort(key=lambda item: item[0], reverse=True)
+    recent_items = [row for _ts, row in ready_rows[:12]]
 
     pdir = prebuilt_dir(data_dir)
+    ref_names = _all_referenced_basenames(data_dir)
+    prebuilt_file_count = 0
+    orphan_file_count = 0
     total_bytes = 0
     if os.path.isdir(pdir):
         try:
             for fn in os.listdir(pdir):
                 if fn.endswith(".png"):
+                    prebuilt_file_count += 1
+                    if fn not in ref_names:
+                        orphan_file_count += 1
                     try:
                         total_bytes += os.path.getsize(os.path.join(pdir, fn))
                     except OSError:
@@ -2874,8 +3061,19 @@ def card_store_status(data_dir: str, *, include_review: bool = True) -> dict:
         except OSError:
             pass
 
+    assets_file_count, assets_size_bytes = _scan_dir_files(assets_dir(data_dir))
+    db_bytes = _db_total_bytes(data_dir)
+
+    latest_ts = max(updated_timestamps) if updated_timestamps else 0.0
+    earliest_ts = min(updated_timestamps) if updated_timestamps else 0.0
+    avg_ms = int(round(sum(render_times) / len(render_times))) if render_times else 0
+    min_ms = min(render_times) if render_times else 0
+    max_ms = max(render_times) if render_times else 0
+
     return {
         "ok": True,
+        "schema_version": str(CARD_SCHEMA_VERSION),
+        "schema_version_label": f"v{CARD_SCHEMA_VERSION}",
         "total_students": len(students),
         "ready": ready,
         "stale": stale,
@@ -2885,4 +3083,20 @@ def card_store_status(data_dir: str, *, include_review: bool = True) -> dict:
         "db_path": db_path(data_dir),
         "prebuilt_dir": pdir,
         "total_size_mb": round(total_bytes / (1024 * 1024), 2),
+        "prebuilt_file_count": prebuilt_file_count,
+        "prebuilt_size_bytes": total_bytes,
+        "orphan_file_count": orphan_file_count,
+        "assets_file_count": assets_file_count,
+        "assets_size_bytes": assets_size_bytes,
+        "assets_size_mb": round(assets_size_bytes / (1024 * 1024), 2),
+        "db_size_bytes": db_bytes,
+        "db_size_mb": round(db_bytes / (1024 * 1024), 2),
+        "latest_rendered_ts": latest_ts,
+        "earliest_rendered_ts": earliest_ts,
+        "avg_render_ms": avg_ms,
+        "min_render_ms": min_ms,
+        "max_render_ms": max_ms,
+        "stale_items": stale_items,
+        "missing_items": missing_items,
+        "recent_items": recent_items,
     }

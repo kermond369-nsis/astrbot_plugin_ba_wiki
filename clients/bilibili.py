@@ -40,6 +40,23 @@ def _prune_cache(now: float | None = None) -> None:
             _CACHE.pop(k, None)
 
 
+def clear_cache() -> int:
+    """清空 B 站搜索结果内存缓存，返回清理条目数。"""
+    n = len(_CACHE)
+    _CACHE.clear()
+    return n
+
+
+def cache_stats() -> dict:
+    """返回 B 站搜索缓存统计（只读；统计前自动剔除已过期条目）。"""
+    _prune_cache()
+    return {
+        "entries": len(_CACHE),
+        "max": int(_CACHE_MAX_SIZE),
+        "ttl_s": int(_CACHE_TTL),
+    }
+
+
 def _strip_html(text: str) -> str:
     return re.sub(r"<[^>]+>", "", str(text or "")).strip()
 

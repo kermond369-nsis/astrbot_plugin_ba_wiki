@@ -5,7 +5,7 @@
 直接交给 commands.handle_ba 分发，零重复逻辑。
 
 设计铁律：
-  1. 以 `/`、`!`、`！` 开头的消息一律返回 None，避免与 @filter.command("ba") 重复响应；
+  1. 以 `/`、`!`、`！` 开头的消息一律返回 None，避免与 @filter.command_group("ba") 重复响应；
   2. 非显式 `ba ` 前缀的短语必须短小（≤40 字符）、不含多角色对比词，且学生名必须经
      directory.resolve() 精确命中（ok=True），绝不宽泛子串误触；
   3. 翻页词（「下页」「上一页」等）仅在 has_page_state=True 时命中；
@@ -33,6 +33,7 @@ _EXPLICIT_DA_RE = re.compile(r"^档案\s+(.+)$")
 
 # /ba 已知子命令头（用于识别带显式前缀的子命令）
 _KNOWN_SUBCOMMANDS = {
+    "技能", "skill", "skills",
     "卡片", "图鉴", "card",
     "面板", "局外面板", "局内面板", "属性", "数值", "stats", "stat",
     "借", "助战", "assist",
@@ -54,7 +55,12 @@ _KNOWN_SUBCOMMANDS = {
     "攻略", "作业", "guide",
     "下页", "下一页", "next", "上页", "上一页", "prev",
     "字体", "font", "字体修复",
-    "帮助", "help",
+    "卡片状态", "card_status", "图鉴状态",
+    "卡片预生成", "card_prebuild", "预生成卡片",
+    "卡片重绘", "重绘卡片", "card_rebuild",
+    "刷新数据", "reload_data", "同步数据",
+    "清缓存", "清理缓存", "clear_cache",
+    "帮助", "help", "?",
 }
 
 # 多角色对比 / 开放讨论关键词（命中直接放行给 LLM；刻意不含单字「和」以免误杀「和纱」「日和」「和香」）
@@ -71,9 +77,19 @@ _PREV_PAGE_WORDS = {"上页", "上一页", "上1页", "翻上页", "往前翻"}
 
 # 玩家查询 / 好友码刷新
 _FRIEND_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{4,20}$")
-_PLAYER_CMD_RE = re.compile(
-    r"^(?P<pre>.*?)(?P<verb>查玩家|查询玩家|玩家查询|查好友码|好友码查询|刷新好友码|刷新玩家|更新好友码)\s+(?P<arg>.+)$"
+_STRICT_MIXED_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{5,12}(?![A-Za-z0-9])"
 )
+_PLAYER_CMD_RE = re.compile(
+    r"^(?P<pre>.*?)(?P<verb>查玩家|查询玩家|玩家查询|查好友码|好友码查询|刷新好友码|刷新玩家|更新好友码)\s*(?P<arg>.+)$"
+)
+_PLAYER_INTENT_WORDS = (
+    "查一下", "帮我查一下", "帮我查下", "帮我查", "查下", "查询", "查", "看看", "看下", "看",
+    "刷新一下", "刷新下", "刷新", "更新一下", "更新",
+    "好友码", "练度", "助战", "玩家", "档案", "资料", "信息", "面板",
+    "这个", "这位", "他的", "她的", "的", "吗", "呢", "呀", "啊", "吧", "请问", "可以", "能", "一下", "帮我", "帮忙",
+)
+_PLAYER_CORE_INTENT = ("练度", "助战", "档案", "资料", "玩家", "好友码", "信息", "面板", "刷新", "更新")
 _SERVER_LOWER_WORDS = {k.lower() for k in arona.SERVER_KEYWORDS}
 
 # 总力战 / 大决战
@@ -246,40 +262,68 @@ def _clean_tail(text: str) -> str:
     return _TRAILING_PUNCT_RE.sub("", (text or "").strip()).strip()
 
 
+_PLAYER_EXPLICIT_WORDS = ("好友码", "玩家", "练度", "刷新", "更新")
+
+
 # ------------------------------------------------------------------ 分类解析器
-def _parse_player(text: str) -> str | None:
+def _parse_player(text: str, data_dir: str = "") -> str | None:
     m = _PLAYER_CMD_RE.match(text)
-    if not m:
-        return None
-    pre = m.group("pre").strip()
-    verb = m.group("verb")
-    arg = m.group("arg").strip()
+    if m:
+        pre = m.group("pre").strip()
+        verb = m.group("verb")
+        arg = m.group("arg").strip()
 
-    srv_id = None
-    if pre:
-        pre_left, srv_id = arona.extract_server(pre)
-        if pre_left.strip():
+        srv_id = None
+        if pre:
+            pre_left, srv_id = arona.extract_server(pre)
+            if pre_left.strip():
+                return None
+
+        # 逐词拆好友码与区服，避免把好友码里包含的 "tw"/"kr"/"na" 误删成区服
+        tokens = arg.split()
+        code = ""
+        rest_tokens: list[str] = []
+        for tok in tokens:
+            if not code and tok.lower() not in _SERVER_LOWER_WORDS and _FRIEND_CODE_RE.match(tok):
+                code = tok
+            else:
+                rest_tokens.append(tok)
+        if not code:
             return None
+        if rest_tokens:
+            left, arg_srv = arona.extract_server(" ".join(rest_tokens))
+            for w in ("练度", "助战", "资料", "档案", "信息", "面板", "的"):
+                left = left.replace(w, " ")
+            if left.strip():
+                return None
+            if arg_srv:
+                srv_id = arg_srv
 
-    # 逐词拆好友码与区服，避免把好友码里包含的 "tw"/"kr"/"na" 误删成区服
-    tokens = arg.split()
-    code = ""
-    rest_tokens: list[str] = []
-    for tok in tokens:
-        if not code and tok.lower() not in _SERVER_LOWER_WORDS and _FRIEND_CODE_RE.match(tok):
-            code = tok
-        else:
-            rest_tokens.append(tok)
-    if not code:
+        cmd_head = "刷新好友码" if verb.startswith(("刷新", "更新")) else "查玩家"
+        srv_name = arona.SERVER_NAME.get(srv_id, "") if srv_id else ""
+        return f"{cmd_head} {code} {srv_name}".strip()
+
+    # 自然中文好友码查询（如「查一下 p6xq9v2 练度」「p6xq9v2 查练度」「B服 p6xq9v2 练度」「刷新 p6xq9v2」）
+    # 严格要求同时含字母与数字的 5~12 位码 + 明确玩家/练度/刷新意图词，绝不误触英文角色名或闲聊
+    codes = _STRICT_MIXED_CODE_RE.findall(text)
+    if len(codes) != 1:
         return None
-    if rest_tokens:
-        left, arg_srv = arona.extract_server(" ".join(rest_tokens))
-        if left.strip():
-            return None
-        if arg_srv:
-            srv_id = arg_srv
-
-    cmd_head = "刷新好友码" if verb.startswith(("刷新", "更新")) else "查玩家"
+    code = codes[0]
+    if code.lower() in _SERVER_LOWER_WORDS:
+        return None
+    work = text.replace(code, " ", 1)
+    if not any(w in work for w in _PLAYER_CORE_INTENT):
+        return None
+    # 防误劫持角色 DevName（如 CH0252面板 / CH0252档案 / CH0252助战）：若命中已知学生且无显式玩家词则放行
+    if data_dir and _is_strict_student(data_dir, code) and not any(w in work for w in _PLAYER_EXPLICIT_WORDS):
+        return None
+    is_refresh = ("刷新" in work) or ("更新" in work)
+    work, srv_id = arona.extract_server(work)
+    for w in sorted(_PLAYER_INTENT_WORDS, key=len, reverse=True):
+        work = work.replace(w, " ")
+    if work.strip():
+        return None
+    cmd_head = "刷新好友码" if is_refresh else "查玩家"
     srv_name = arona.SERVER_NAME.get(srv_id, "") if srv_id else ""
     return f"{cmd_head} {code} {srv_name}".strip()
 
@@ -358,18 +402,18 @@ def _parse_guide(text: str) -> str | None:
 
 def _parse_card(text: str, data_dir: str) -> str | None:
     if text in ("卡片状态", "图鉴状态", "卡片进度", "预生成状态"):
-        return "卡片 状态"
+        return "卡片状态"
     if text in ("卡片预生成", "预生成卡片", "卡片预构建"):
-        return "卡片 预生成"
+        return "卡片预生成"
     for pat in _CARD_PATTERNS:
         m = pat.match(text)
         if not m:
             continue
         student_kw = m.group(1).strip()
         if student_kw in ("状态", "进度"):
-            return "卡片 状态"
+            return "卡片状态"
         if student_kw in ("预生成", "预构建"):
-            return "卡片 预生成"
+            return "卡片预生成"
         if student_kw and _is_strict_student(data_dir, student_kw):
             return f"卡片 {student_kw}"
     return None
@@ -544,7 +588,7 @@ def _parse_natural(text: str, data_dir: str, *, has_page_state: bool, allow_bare
         return "上页" if has_page_state else None
 
     # 玩家查询 / 好友码刷新
-    hit = _parse_player(clean)
+    hit = _parse_player(clean, data_dir)
     if hit:
         return hit
 
