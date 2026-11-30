@@ -43,18 +43,28 @@
 - **局内（`battle`）**：局外基础上叠加 `Passive` / `ExtraPassive` / 专2 `WeaponPassive` 自 Buff、专3 最优地形升阶与前锋专4主属性克制 +10%。
 - **支援属性**：严格按 `is_support_student(record)`（`SquadType == "Support"`）判定，且仅由**局外面板**折算给前排。
 
-## 名字解析与泛指令路由
+## 规范化指令组与泛指令路由
 
+- `main.py` 注册 `@filter.command_group("ba")` + 29 条单层 `@ba_group.command(...)`（23 条公开查询 + 6 条管理员维护：`字体` / `卡片状态` / `卡片预生成` / `卡片重绘` / `刷新数据` / `清缓存`），管理员指令严格将 `@filter.permission_type(filter.PermissionType.ADMIN)` 置于 `@ba_group.command(...)` 外层，保证 AstrBot 4.x `get_handler_or_create()` 保留 `extras_configs["sub_command"]=True` 且正确呈现树形权限分级。
+- `fuzzy_listener` 设为 `priority=-10`，在全部 `priority=0` 子指令之后执行：一方面承接 `/ba <角色> [槽位] [等级]` 技能简写兜底（屏蔽全部已注册子指令名与别名，绝不绕过鉴权或复活 WebUI 禁用子指令），另一方面提供免斜杠自然短语解析与助战 1~5 追问续查。
 - `directory.py` 在 `load_all()` 中同时缓存 `bases` 基名表并将学生 ID 直接索引入 `index`，`_resolve_alias_target` 同时支持官方名、显示名、DevName 与 kivo 译名/绰号。
 - `fuzzy.py` 提供无副作用的 `parse_fuzzy(text, data_dir, has_page_state=..., allow_bare=...)`，把免斜杠自然短语翻译为 `/ba` 子命令交给 `commands.handle_ba` 分发，命中后 `event.stop_event()` 截断 LLM（0 Token）；裸学生名（`allow_bare=True`）默认路由至 `卡片 <角色>`；翻页词仅在 `has_page_state=True` 时命中；多角色开放对比与长句闲聊静默放行。
+
+## 独立设置面板架构
+
+- `main.py` 保留 `AstrBotConfig` 原对象（不转 `dict`），通过 `panel_api.register_panel_apis(self)` 挂载 18 条 `/astrbot_plugin_ba_wiki/*` Web API（含首屏 `panel/monitor`、`panel/cache/clear` 与向下兼容 `/font/status`、`/font/download`）。
+- 后端返回扁平 JSON（顶层不含 `"data"` 键，避免被 AstrBot `PluginViewPage` bridge 解包丢字段）；配置更新按分组深合并后持久化；arona 连通自检严格脱敏；别名表保存后立即调用 `directory.invalidate(data_dir)`。
+- 前端统一收口至 `pages/settings/`，不与 `views/` 或旧 `pages/font/` 并存。
 
 ## 目录结构
 
 ```
-main.py               AstrBot 胶水（生命周期 / terminate / 工具绑定 / /ba 与 fuzzy 监听）
+main.py               AstrBot 胶水（生命周期 / terminate / 工具绑定 / 29 条 /ba 子指令组 / priority=-10 兜底与 fuzzy / panel_api 挂载）
+panel_api.py          独立运行监视与运维面板后端 HTTP API（18 条路由，含脱敏遥测、白名单清缓存与分组配置持久化）
+pages/settings/       独立设置面板前端单入口（index.html / style.css / app.js）
 fuzzy.py              免斜杠泛指令解析与意图路由
 tools.py              15 个 LLM 工具定义与 payload 组装
-commands.py           /ba 全分支分发与参数解析
+commands.py           /ba 全分支分发、参数解析与管理员守卫
 directory.py          多语言 + kivo + 别名解析与显示策略
 skills.py             技能槽位映射与逐级数值展开
 render.py             全部文本渲染
