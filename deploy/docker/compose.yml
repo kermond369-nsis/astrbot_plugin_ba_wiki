@@ -1,17 +1,22 @@
-# arona 中转（token 注入）—— 运行态配置，直接用镜像起，不在这里构建。
+# arona 中转（单源多 Key 轮询）—— 运行态配置，直接用镜像起，不在这里构建。
 #
 # 部署目录长这样：
-#   /opt/aronaproxy/compose.yml          ← 本文件
-#   /opt/aronaproxy/config/proxy.env     ← PROXY_KEY 等
-#   /opt/aronaproxy/config/arona_token.txt ← <QQ号>:<密钥>
+#   /opt/aronaproxy/compose.yml            ← 本文件
+#   /opt/aronaproxy/config/proxy.env       ← PROXY_KEY / 轮询策略 / 冷却参数等
+#   /opt/aronaproxy/config/arona_token.txt ← 每行一把 <QQ号>:<密钥>（兼容单行，改完热加载）
 #
 # 起：docker compose up -d
 services:
   arona-relay:
-    # 官方构建的镜像（GitHub Actions 自动发布，amd64 + arm64 双架构）：
-    #   docker compose pull && docker compose up -d
-    # 想用本地自己编译的，把下面这行换成本地 tag（docker build -t arona-relay:1.0.0 .）
-    image: ghcr.io/kermond369-nsis/arona-relay:1.0.0
+    # 两种方式获取镜像（二选一）：
+    # 1) 从 GHCR 拉取（默认，amd64 + arm64 双架构，镜像版本号跟随插件主版本自动发布）：
+    #      docker compose pull && docker compose up -d
+    #    - `:latest` 始终指向最新主版本；若需锁死具体版本可改为 `ghcr.io/kermond369-nsis/arona-relay:0.9.1`
+    # 2) 本地离线镜像包加载 / 源码自构建：
+    #      docker load -i arona-relay-0.9.1.tar.gz
+    #      docker compose up -d
+    #    （若本地自构建为 arona-relay:0.9.1，可将下面 image 改为 arona-relay:0.9.1）
+    image: ghcr.io/kermond369-nsis/arona-relay:latest
     container_name: arona-relay
     restart: unless-stopped
 
@@ -21,7 +26,7 @@ services:
       - "127.0.0.1:3030:30303"
 
     volumes:
-      # 配置全在 ./config，只读挂载；换 token 不用重启容器
+      # 配置全在 ./config，只读挂载；增删/替换 token 不用重启容器（按 mtime 热加载）
       - ./config:/config:ro
 
     # 加固：只读根文件系统 + 丢掉全部 capability + 禁提权
@@ -34,7 +39,7 @@ services:
       - no-new-privileges:true
 
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:30303/healthz', timeout=4)"]
+      test: ["CMD", "python", "-c", "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.environ.get('PROXY_PORT','30303'), timeout=4)"]
       interval: 30s
       timeout: 5s
       retries: 3

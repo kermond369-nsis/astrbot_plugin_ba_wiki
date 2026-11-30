@@ -1,15 +1,29 @@
 # 这个文件只是说明，别把它当配置用。
 #
-# 正确的做法：把本文件复制成同目录的 arona_token.txt，然后**只写一行**：
+# 正确的做法：把本文件复制成同目录的 arona_token.txt，然后按行写入一把或多把 token：
+#   - 100% 兼容旧版单行格式（只写一行 <QQ号>:<密钥>）
+#   - 多 Key 模式（v0.9.1+）：每行一把 <QQ号>:<密钥>，忽略空行与 # 开头注释行，自动去重
 #
-#     <QQ号>:<密钥>
+# 单 Key 示例：
+#     12345678:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 #
-# 例：12345678:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# 多 Key 示例（同一台外部中转服务器分摊配额 / 4003 自动切槽）：
+#     # 主号（slot#0）
+#     12345678:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+#     # 备号（slot#1）
+#     87654321:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 #
-# 几个要点：
-# - token 与「首次请求的 IP」绑定，绑死不可改；首次请求就是这台中转服务器的出口 IP。
-# - 换服务器 = 换 IP，必须找 arona 管理报备迁移，自己改不了。
-# - 文件里除了那一行，不要放别的有效内容（服务端按整行读入并 strip）。
-# - 改完不用重启容器：服务按文件 mtime 热加载。
+# 【同 IP 绑定注意事项（必读！）】
+# - token 与「首次请求的出口 IP」永久绑定，绑死不可自行更改；换 IP 必须找 arona 管理报备迁移。
+# - 本文件里的**所有 token 都会通过这台中转机的同一个出口 IP** 发往 api.arona.icu：
+#   1) 请只放入「首次即在本机使用」的新 token，或「已绑定本机出口 IP」的 token；
+#   2) 严禁把已经绑定到**其他机器 IP** 的 token 混进本文件！否则会触发 4005/4007 并导致账号封禁
+#      （中转在收到 4005/4007 后会自动对该槽位挂全局长隔离以防续封，但仍应避免混放）。
+# - 如果多把 token 分别绑定在不同的固定出口 IP，请分别部署多个中转实例，并在插件端
+#   `arona_proxy.json` 配置多外部源轮询（双层组合）。
+#
+# 运维要点：
+# - 热加载：增删、修改本文件无需重启容器，中转按文件 (mtime_ns, size) 自动热加载并清零新/改 key 的冷却；
+# - 脱敏保护：日志与 /healthz 只输出槽位号（slot#0/slot#1）与加载数量，绝不打印明文 token；
 # - 权限：rootful docker 用 600 即可；rootless docker 下容器内 root 映射到子 uid，
 #   600 会 PermissionError，此时用 644（README 排障表有记）。

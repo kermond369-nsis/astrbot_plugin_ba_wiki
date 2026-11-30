@@ -1,8 +1,12 @@
 name: build-relay-image
 
-# 构建 deploy/docker 里的 arona 中转镜像并推到 GHCR：
-#   ghcr.io/<owner>/arona-relay:latest
-#   ghcr.io/<owner>/arona-relay:1.0.0      （版本号取自 deploy/docker/proxy.py 的 VERSION）
+# 构建 deploy/docker 里的 arona 中转镜像并推到 GHCR（版本号跟随插件主版本）：
+#   - 推送主版本 tag（v*，如 v0.9.1 / v0.9.2 / v1.0.0）时自动构建并推送 amd64 + arm64 双架构镜像；
+#   - 推送 main 分支且改动了 deploy/docker/** 或本工作流时也会自动构建更新。
+# 产出标签：
+#   ghcr.io/<owner>/arona-relay:latest       （默认分支与 v* tag 均自动更新）
+#   ghcr.io/<owner>/arona-relay:0.9.1        （版本号取自 deploy/docker/proxy.py 的 VERSION）
+#   ghcr.io/<owner>/arona-relay:v0.9.1       （来自 v* tag）
 #   ghcr.io/<owner>/arona-relay:sha-<短哈希>
 # 用仓库内置 GITHUB_TOKEN 推送，不需要任何自建密钥。
 
@@ -13,8 +17,8 @@ on:
       - 'deploy/docker/**'
       - '.github/workflows/docker.yml'
     tags:
-      # 只认中转专属 tag，避免每次发插件版本都重建镜像
-      - 'relay-v*'
+      # 跟随插件主版本 tag 自动构建并推送镜像（tag 推送不受 paths 过滤限制）
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -22,8 +26,9 @@ permissions:
   packages: write
 
 concurrency:
-  group: relay-image-${{ github.ref }}
-  cancel-in-progress: true
+  # 统一并发组且不取消进行中任务，避免同时推 main 与 v* tag 时相互取消或竞争覆盖 :latest
+  group: relay-image
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -45,6 +50,7 @@ jobs:
         id: ver
         run: |
           V=$(grep -oP '^VERSION = "\K[^"]+' deploy/docker/proxy.py)
+          test -n "$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "版本: $V"
 
@@ -55,7 +61,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/arona-relay
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=raw,value=${{ steps.ver.outputs.version }}
             type=sha,format=short,prefix=sha-
             type=ref,event=tag

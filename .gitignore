@@ -15,6 +15,7 @@ names_kivo.json
 # 密钥与凭证
 .env
 arona_token.txt
+arona_proxy.json
 arona-proxy-key.txt
 *.key
 *.pem
@@ -30,6 +31,8 @@ Thumbs.db
 
 # 构建产物与历史存档（如需保留请放 Release）
 *.zip
+arona-relay-*.tar
+arona-relay-*.tar.gz
 
 # 中转容器：配置与 token 不进仓库（只提交 *.example）
 deploy/docker/config/proxy.env

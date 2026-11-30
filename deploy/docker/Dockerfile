@@ -1,18 +1,18 @@
-# arona 中转（token 注入）—— 最小镜像
+# arona 中转（单源多 Key 轮询与按域隔离故障转移）—— 最小镜像
 #
-# 只做一件事：用本机出口 IP 去调 api.arona.icu，并注入 token。
+# 只做一件事：用本机出口 IP 去调 api.arona.icu，按域隔离轮询多把 token 并在 4003/4005/4007 时自动切槽。
 # 容器**不处理 TLS**：域名、证书、HTTPS 全部交给前置反代；这里只听内网明文 HTTP。
 #
 # 构建（镜像里不含任何密钥，配置一律运行时挂载）：
-#   docker compose build
+#   docker build -t arona-relay:0.9.1 .
 # 国内拉不动 Docker Hub 时：
-#   docker compose build --build-arg BASE_IMAGE=docker.1panel.live/library/python:3.12-alpine
+#   docker build --build-arg BASE_IMAGE=docker.1panel.live/library/python:3.12-alpine -t arona-relay:0.9.1 .
 ARG BASE_IMAGE=python:3.12-alpine
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="arona-relay" \
-      org.opencontainers.image.description="arona.icu token-injecting relay (HTTP only, TLS by reverse proxy)" \
-      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.description="arona.icu multi-key token-injecting relay (HTTP only, TLS by reverse proxy)" \
+      org.opencontainers.image.version="0.9.1" \
       org.opencontainers.image.licenses="AGPL-3.0"
 
 ENV PYTHONUNBUFFERED=1 \
