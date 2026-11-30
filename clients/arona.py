@@ -7,11 +7,12 @@
    注意：token 绑定首次请求的 IP 且不可更改；同一 token 从非绑定 IP 反复请求
    会被封 24h（`4005`）。AstrBot 换了出口 IP 后要重新申请 token。
 
-2) 经 HTTPS 转发
-   在插件数据目录放 `arona_proxy.json`：
-       {"url": "https://<转发机IP>:8443", "key": "<共享密钥>"}
+2) 经 HTTPS 转发（支持单源与多外部中转服务源轮询 / 故障转移）
+   在插件数据目录放 `arona_proxy.json`（按 mtime+size 热加载，改完免重启 AstrBot）：
+   - 单源兼容格式：{"url": "https://<转发域名>", "key": "<共享密钥>"}
+   - 多源推荐格式：{"strategy": "round_robin", "proxies": [{"name": "relay-1", "url": "...", "key": "..."}, ...]}
+   - 简洁数组格式：[{"url": "...", "key": "..."}, ...]
    转发机用自己（已绑定的）IP 去调 arona，客户端不需要持有 token。
-   证书为自签，需在客户端把该证书装进系统信任库（update-ca-certificates）。
    注意：中转机通常只转发 `/api/*` 路径。
 
 token 读取顺序（仅直连模式）：data 目录 `arona_token.txt` → 环境变量 ARONA_TOKEN → 测试 token。
@@ -24,12 +25,15 @@ token 读取顺序（仅直连模式）：data 目录 `arona_token.txt` → 环�
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE = "https://api.arona.icu"
@@ -47,6 +51,31 @@ SERVER_NAME = {
     1: "国服", 2: "B服", 3: "日服", 4: "综合", 5: "国际服",
     6: "港澳台", 7: "韩服", 8: "亚服", 9: "北美服",
 }
+
+# 官网 SearchFriendDetail（/api/friends/find、refresh、raid_history、eliminate_raid_history）
+# 仅认 7 个区服：1(国服=官服+B服)、3(日服)、5(国际服)、6(港澳台)、7(韩服)、8(亚服)、9(北美服)；
+# B服(2) 必须归一化为 1 发给后端，由响应体 data.server 反标真实归属（1=官服 / 2=B服）。
+FRIEND_DETAIL_SERVERS: frozenset[int] = frozenset({1, 3, 5, 6, 7, 8, 9})
+# 官网 FavorRank（/api/friends/findRank）仅认 3 个区服：1(国服=官服+B服)、3(日服)、4(国际服大区)
+FIND_RANK_SERVERS: frozenset[int] = frozenset({1, 3, 4})
+
+
+def normalize_friend_server(server: int | str | None) -> int:
+    """将区服 ID 归一化为 /api/friends/find 等好友详情接口认可的枚举值（B服 2 -> 1）。"""
+    n = _safe_int(server, 1)
+    if n == 2:
+        return 1
+    return n if n in FRIEND_DETAIL_SERVERS else 1
+
+
+def normalize_find_rank_server(server: int | str | None) -> int:
+    """将区服 ID 归一化为 /api/friends/findRank 认可的枚举值（2 -> 1，5/6/7/8/9 -> 4）。"""
+    n = _safe_int(server, 1)
+    if n == 2:
+        return 1
+    if n in (5, 6, 7, 8, 9):
+        return 4
+    return n if n in FIND_RANK_SERVERS else 1
 
 TIER_LABEL = {
     1: "一档",
@@ -103,7 +132,25 @@ ECHELON_LABEL = {
 
 _lock = threading.Lock()
 _cache_lock = threading.Lock()
+_pool_lock = threading.Lock()
 _last_call = 0.0
+_QUOTA_DOMAINS: tuple[str, ...] = ("friends", "raid")
+_quota_blocked_until: dict[str, float] = {}
+_QUOTA_COOLDOWN_S = 45.0
+
+_PROXY_STRATEGIES: tuple[str, ...] = ("round_robin", "failover")
+_DEFAULT_PROXY_STRATEGY = "round_robin"
+_DEFAULT_PROXY_COOLDOWN_4003 = 300.0
+_DEFAULT_PROXY_COOLDOWN_ERROR = 60.0
+_DEFAULT_PROXY_COOLDOWN_BAN = 1800.0
+
+# 多外部中转服务源配置热加载缓存与运行态冷却表（均由 _pool_lock 保护）
+_proxy_cfg_cache: dict[str, tuple[tuple[int, int], dict]] = {}
+_source_domain_cooldown: dict[tuple[tuple[str, str, str, str], str], float] = {}
+_source_error_cooldown: dict[tuple[str, str, str, str], float] = {}
+_source_quarantine: dict[tuple[str, str, str, str], float] = {}
+_rr_cursor: dict[tuple[str, str], int] = {}
+_last_call_by_target: dict[tuple[str, str, str, str], float] = {}
 
 _cache: dict[str, tuple[float, object]] = {}
 _CACHE_TTL = 300
@@ -149,11 +196,108 @@ def _cache_delete(store: dict, key: str) -> None:
         store.pop(key, None)
 
 
-def clear_cache() -> None:
-    """清空客户端内存缓存（含底层响应缓存与助战结果缓存）。"""
+def _quota_domain(path: str) -> str:
+    """按接口路径划分 4003 熔断冷却域：/api/friends/* 归为 friends，其余归为 raid。"""
+    p = str(path or "").strip()
+    return "friends" if p.startswith("/api/friends/") else "raid"
+
+
+def clear_cache() -> dict:
+    """清空客户端内存缓存（含底层响应缓存、助战结果缓存、各域 4003 熔断冷却与多源池冷却/轮询状态），返回清理前后计数。"""
     with _cache_lock:
+        api_n = len(_cache)
+        assist_n = len(_assist_cache)
         _cache.clear()
         _assist_cache.clear()
+        _quota_blocked_until.clear()
+    with _pool_lock:
+        _proxy_cfg_cache.clear()
+        _source_domain_cooldown.clear()
+        _source_error_cooldown.clear()
+        _source_quarantine.clear()
+        _rr_cursor.clear()
+        _last_call_by_target.clear()
+    return {
+        "api_cleared": api_n,
+        "assist_cleared": assist_n,
+        "total_cleared": api_n + assist_n,
+    }
+
+
+def is_quota_error(err: object) -> bool:
+    s = str(err or "")
+    return ("4003" in s) or ("额度" in s)
+
+
+def is_fatal_auth_error(err: object) -> bool:
+    s = str(err or "")
+    return any(k in s for k in ("4003", "4005", "4007", "额度", "封禁", "token 无效"))
+
+
+def quota_cooldown_remaining(domain: str | None = None) -> int:
+    """返回指定域的 4003 熔断剩余冷却秒数；domain=None 时返回全部域中的最大剩余秒数（向后兼容）。"""
+    now = time.time()
+    with _cache_lock:
+        if domain is not None:
+            rem = float(_quota_blocked_until.get(str(domain), 0.0) or 0.0) - now
+        else:
+            rem = max((float(v or 0.0) - now for v in _quota_blocked_until.values()), default=0.0)
+    return 0 if rem <= 0 else int(math.ceil(rem))
+
+
+def _trip_quota_cooldown(seconds: float = _QUOTA_COOLDOWN_S, domain: str = "friends") -> None:
+    dom = str(domain or "friends")
+    until = time.time() + max(1.0, float(seconds))
+    with _cache_lock:
+        prev = float(_quota_blocked_until.get(dom, 0.0) or 0.0)
+        _quota_blocked_until[dom] = max(prev, until)
+
+
+def _count_active_source_cooldowns(now: float) -> int:
+    with _pool_lock:
+        for k in [k for k, v in _source_domain_cooldown.items() if float(v or 0.0) <= now]:
+            _source_domain_cooldown.pop(k, None)
+        for k in [k for k, v in _source_error_cooldown.items() if float(v or 0.0) <= now]:
+            _source_error_cooldown.pop(k, None)
+        for k in [k for k, v in _source_quarantine.items() if float(v or 0.0) <= now]:
+            _source_quarantine.pop(k, None)
+        return (
+            len(_source_domain_cooldown)
+            + len(_source_error_cooldown)
+            + len(_source_quarantine)
+        )
+
+
+def cache_stats() -> dict:
+    """返回 arona 进程内缓存统计（只读、零凭据；统计前自动剔除已过期条目）。"""
+    now = time.time()
+    with _cache_lock:
+        for k in [k for k, (ts, _v) in _cache.items() if now - ts >= _CACHE_TTL]:
+            _cache.pop(k, None)
+        for k in [k for k, (ts, _v) in _assist_cache.items() if now - ts >= _ASSIST_TTL]:
+            _assist_cache.pop(k, None)
+        api_n = len(_cache)
+        assist_n = len(_assist_cache)
+        domains = list(_QUOTA_DOMAINS) + [
+            d for d in _quota_blocked_until if d not in _QUOTA_DOMAINS
+        ]
+        cooldown_by_domain = {}
+        for d in domains:
+            rem = float(_quota_blocked_until.get(d, 0.0) or 0.0) - now
+            cooldown_by_domain[d] = 0 if rem <= 0 else int(math.ceil(rem))
+    source_cd_active = _count_active_source_cooldowns(now)
+    return {
+        "api_entries": api_n,
+        "api_max": int(_CACHE_MAX),
+        "api_ttl_s": int(_CACHE_TTL),
+        "assist_entries": assist_n,
+        "assist_max": int(_ASSIST_MAX),
+        "assist_ttl_s": int(_ASSIST_TTL),
+        "total_entries": api_n + assist_n,
+        "last_call_ts": float(_last_call or 0.0),
+        "quota_cooldown_by_domain": cooldown_by_domain,
+        "source_cooldowns_active": source_cd_active,
+    }
 
 
 def _post_cache_key(path: str, body: dict) -> str:
@@ -210,22 +354,454 @@ def _token(data_dir: str | None = None) -> tuple[str, bool]:
     return TEST_TOKEN, True
 
 
-def _proxy_cfg(data_dir: str | None) -> tuple[str, str] | None:
-    """读取 HTTPS 转发配置，存在则走转发、不持有 token。"""
-    if not data_dir:
-        return None
-    p = os.path.join(data_dir, PROXY_FILE)
-    if not os.path.exists(p):
-        return None
+_LABEL_SCHEME_RE = re.compile(r"://")
+_LABEL_IPV4_RE = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
+_LABEL_IPV6_RE = re.compile(r"(?:\[[0-9a-fA-F:]+\]|(?:[0-9a-fA-F]{1,4}:){2,}[0-9a-fA-F:]*)")
+_LABEL_PORT_RE = re.compile(r":\d{2,5}(?:\b|$)")
+_LABEL_DOMAIN_RE = re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z]{2,}\b", re.I)
+_LABEL_QQ_TOKEN_RE = re.compile(r"\b\d{5,15}:\S+")
+_LABEL_HEX_SECRET_RE = re.compile(r"\b[0-9a-f]{16,}\b", re.I)
+_LABEL_SECRET_WORD_RE = re.compile(
+    r"(?:ba-token|x-proxy-key|authorization|secret|token|api[_-]?key|proxy[_-]?key|passwd|password)",
+    re.I,
+)
+_LABEL_OPAQUE_SECRET_RE = re.compile(r"^[A-Za-z0-9_+/=-]{24,}$")
+
+_ERR_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.I)
+_ERR_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
+_ERR_SECRET_HEADER_RE = re.compile(
+    r"(?:ba-token\s+\S+|x-proxy-key\s*[:=]\s*\S+|authorization\s*[:=]\s*\S+)",
+    re.I,
+)
+_ERR_QQ_TOKEN_RE = re.compile(r"\b\d{5,15}:[A-Za-z0-9_\-]{4,}\b")
+
+
+def _parse_positive_float(val, default: float) -> float:
+    if isinstance(val, bool) or val is None:
+        return float(default)
     try:
-        with open(p, encoding="utf-8") as f:
-            cfg = json.load(f)
-        url = str(cfg.get("url") or "").rstrip("/")
+        f = float(val)
+    except (TypeError, ValueError):
+        return float(default)
+    if math.isnan(f) or math.isinf(f) or f <= 0:
+        return float(default)
+    return f
+
+
+def _norm_proxy_path(data_dir: str | os.PathLike | None) -> str:
+    if not data_dir:
+        return ""
+    return os.path.normcase(os.path.abspath(os.path.join(os.fspath(data_dir), PROXY_FILE)))
+
+
+def _empty_proxy_pool() -> dict:
+    return {
+        "strategy": _DEFAULT_PROXY_STRATEGY,
+        "endpoints": [],
+        "cooldown_4003": float(_DEFAULT_PROXY_COOLDOWN_4003),
+        "cooldown_error": float(_DEFAULT_PROXY_COOLDOWN_ERROR),
+        "cooldown_ban": float(_DEFAULT_PROXY_COOLDOWN_BAN),
+    }
+
+
+def _source_state_key(cfg_path: str, ep: dict) -> tuple[str, str, str, str]:
+    return (
+        cfg_path,
+        str(ep.get("id") or ""),
+        str(ep.get("url") or ""),
+        str(ep.get("key") or ""),
+    )
+
+
+def _prune_config_states_locked(
+    cfg_path: str,
+    valid_keys: set[tuple[str, str, str, str]],
+) -> None:
+    for k in [k for k in _source_domain_cooldown if k[0][0] == cfg_path and k[0] not in valid_keys]:
+        _source_domain_cooldown.pop(k, None)
+    for k in [k for k in _source_error_cooldown if k[0] == cfg_path and k not in valid_keys]:
+        _source_error_cooldown.pop(k, None)
+    for k in [k for k in _source_quarantine if k[0] == cfg_path and k not in valid_keys]:
+        _source_quarantine.pop(k, None)
+    for k in [k for k in _last_call_by_target if k[0] == cfg_path and k not in valid_keys]:
+        _last_call_by_target.pop(k, None)
+    if not valid_keys:
+        for k in [k for k in _rr_cursor if k[0] == cfg_path]:
+            _rr_cursor.pop(k, None)
+
+
+def _sanitize_source_label(raw_name: str, fallback_id: str, url: str = "", key: str = "") -> str:
+    """严格脱敏中转源显示名称：含 URL/域名/IP/端口/密钥特征时强制回退为匿名 source#N。"""
+    s = str(raw_name or "").strip()
+    if not s or len(s) > 32 or any(ord(c) < 32 for c in s):
+        return fallback_id
+    s_low = s.lower()
+    if "localhost" in s_low:
+        return fallback_id
+    if key and (s == key or (len(key) >= 4 and key.lower() in s_low)):
+        return fallback_id
+    if url:
+        if url.lower() in s_low:
+            return fallback_id
+        try:
+            parsed = urllib.parse.urlparse(url)
+            for part in (parsed.netloc, parsed.hostname):
+                if part and len(part) >= 3 and part.lower() in s_low:
+                    return fallback_id
+        except Exception:  # noqa: BLE001
+            pass
+    if (
+        _LABEL_SCHEME_RE.search(s)
+        or _LABEL_IPV4_RE.search(s)
+        or _LABEL_IPV6_RE.search(s)
+        or _LABEL_PORT_RE.search(s)
+        or _LABEL_DOMAIN_RE.search(s)
+        or _LABEL_QQ_TOKEN_RE.search(s)
+        or _LABEL_HEX_SECRET_RE.search(s)
+        or _LABEL_SECRET_WORD_RE.search(s)
+    ):
+        return fallback_id
+    if (
+        _LABEL_OPAQUE_SECRET_RE.fullmatch(s)
+        and any(c.isdigit() for c in s)
+        and any(c.isalpha() for c in s)
+    ):
+        return fallback_id
+    return s
+
+
+def _sanitize_error_text(text: str, endpoints: list[dict] | None = None) -> str:
+    """清理错误文本中可能残留的私密中转 URL、主机名、IP、Proxy Key 或 Token。"""
+    s = str(text or "").strip()
+    if not s:
+        return "请求失败"
+    secrets: list[str] = []
+    for ep in endpoints or []:
+        url = str(ep.get("url") or "")
+        key = str(ep.get("key") or "")
         if url:
-            return url, str(cfg.get("key") or "")
+            secrets.append(url)
+            try:
+                parsed = urllib.parse.urlparse(url)
+                if parsed.netloc:
+                    secrets.append(parsed.netloc)
+                if parsed.hostname:
+                    secrets.append(parsed.hostname)
+            except Exception:  # noqa: BLE001
+                pass
+        if key and len(key) >= 4:
+            secrets.append(key)
+    for sec in sorted({x for x in secrets if x}, key=len, reverse=True):
+        s = s.replace(sec, "[已脱敏]")
+    s = _ERR_SECRET_HEADER_RE.sub("[已脱敏]", s)
+    s = _ERR_URL_RE.sub("[已脱敏地址]", s)
+    s = _ERR_IPV4_RE.sub("[已脱敏主机]", s)
+    s = _ERR_QQ_TOKEN_RE.sub("[已脱敏]", s)
+    return s
+
+
+def _parse_proxy_payload(cfg) -> dict:
+    """解析单源对象 / 多源 proxies 对象 / 简洁数组三种 arona_proxy.json 配置格式。"""
+    strategy = _DEFAULT_PROXY_STRATEGY
+    cd_4003 = _DEFAULT_PROXY_COOLDOWN_4003
+    cd_err = _DEFAULT_PROXY_COOLDOWN_ERROR
+    cd_ban = _DEFAULT_PROXY_COOLDOWN_BAN
+    raw_items: list = []
+
+    if isinstance(cfg, list):
+        raw_items = cfg
+    elif isinstance(cfg, dict):
+        st = str(cfg.get("strategy") or "").strip().lower()
+        if st in _PROXY_STRATEGIES:
+            strategy = st
+        cd_4003 = _parse_positive_float(cfg.get("cooldown_4003"), _DEFAULT_PROXY_COOLDOWN_4003)
+        cd_err = _parse_positive_float(cfg.get("cooldown_error"), _DEFAULT_PROXY_COOLDOWN_ERROR)
+        cd_ban = _parse_positive_float(cfg.get("cooldown_ban"), _DEFAULT_PROXY_COOLDOWN_BAN)
+        if isinstance(cfg.get("proxies"), list):
+            raw_items = cfg["proxies"]
+        elif cfg.get("url") is not None:
+            raw_items = [cfg]
+
+    endpoints: list[dict] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("enabled") is False:
+            continue
+        raw_url = item.get("url")
+        url = str(raw_url or "").strip().rstrip("/") if isinstance(raw_url, str) else ""
+        if not url:
+            continue
+        sid = f"source#{len(endpoints)}"
+        raw_name = str(item.get("name") or "").strip()
+        key = str(item.get("key") or "").strip()
+        endpoints.append(
+            {
+                "id": sid,
+                "name": raw_name or sid,
+                "url": url,
+                "key": key,
+            }
+        )
+
+    return {
+        "strategy": strategy,
+        "endpoints": endpoints,
+        "cooldown_4003": float(cd_4003),
+        "cooldown_error": float(cd_err),
+        "cooldown_ban": float(cd_ban),
+    }
+
+
+def _proxy_pool(data_dir: str | None) -> dict:
+    """按 (path, mtime_ns, size) 热加载并解析多外部中转服务源配置（改配置免重启）。"""
+    cfg_path = _norm_proxy_path(data_dir)
+    if not cfg_path:
+        return _empty_proxy_pool()
+    try:
+        st = os.stat(cfg_path)
+    except OSError:
+        with _pool_lock:
+            _proxy_cfg_cache.pop(cfg_path, None)
+            _prune_config_states_locked(cfg_path, set())
+        return _empty_proxy_pool()
+
+    sig = (st.st_mtime_ns, st.st_size)
+    with _pool_lock:
+        cached = _proxy_cfg_cache.get(cfg_path)
+        if cached is not None and cached[0] == sig:
+            base = cached[1]
+            return {
+                "strategy": base["strategy"],
+                "endpoints": [dict(ep) for ep in base["endpoints"]],
+                "cooldown_4003": base["cooldown_4003"],
+                "cooldown_error": base["cooldown_error"],
+                "cooldown_ban": base["cooldown_ban"],
+            }
+
+    try:
+        with open(cfg_path, encoding="utf-8") as f:
+            raw_cfg = json.load(f)
+        parsed = _parse_proxy_payload(raw_cfg)
     except Exception:  # noqa: BLE001
-        return None
+        with _pool_lock:
+            _proxy_cfg_cache.pop(cfg_path, None)
+            _prune_config_states_locked(cfg_path, set())
+        return _empty_proxy_pool()
+
+    valid_keys = {_source_state_key(cfg_path, ep) for ep in parsed["endpoints"]}
+    with _pool_lock:
+        _proxy_cfg_cache[cfg_path] = (sig, parsed)
+        _prune_config_states_locked(cfg_path, valid_keys)
+    return {
+        "strategy": parsed["strategy"],
+        "endpoints": [dict(ep) for ep in parsed["endpoints"]],
+        "cooldown_4003": parsed["cooldown_4003"],
+        "cooldown_error": parsed["cooldown_error"],
+        "cooldown_ban": parsed["cooldown_ban"],
+    }
+
+
+def _proxy_cfg(data_dir: str | None) -> tuple[str, str] | None:
+    """读取 HTTPS 转发配置（向后兼容旧签名）：存在至少 1 个有效源时返回首个 (url, key)。"""
+    pool = _proxy_pool(data_dir)
+    endpoints = pool["endpoints"]
+    if endpoints:
+        first = endpoints[0]
+        return first["url"], first["key"]
     return None
+
+
+def proxy_pool_status(data_dir: str | None = None) -> dict:
+    """返回严格脱敏的多外部中转源池健康状态（严禁包含任何 URL、域名、IP、端口或 key）。"""
+    pool = _proxy_pool(data_dir)
+    endpoints = pool["endpoints"]
+    if not endpoints:
+        return {
+            "mode": "direct",
+            "strategy": "direct",
+            "source_count": 0,
+            "healthy_friends": 0,
+            "healthy_raid": 0,
+            "sources": [],
+        }
+
+    cfg_path = _norm_proxy_path(data_dir)
+    now = time.time()
+    sources: list[dict] = []
+    healthy_friends = 0
+    healthy_raid = 0
+
+    with _pool_lock:
+        for ep in endpoints:
+            sk = _source_state_key(cfg_path, ep)
+
+            q_rem = float(_source_quarantine.get(sk, 0.0) or 0.0) - now
+            if q_rem <= 0:
+                _source_quarantine.pop(sk, None)
+                q_s = 0
+            else:
+                q_s = int(math.ceil(q_rem))
+
+            err_rem = float(_source_error_cooldown.get(sk, 0.0) or 0.0) - now
+            if err_rem <= 0:
+                _source_error_cooldown.pop(sk, None)
+                err_s = 0
+            else:
+                err_s = int(math.ceil(err_rem))
+
+            f_rem = float(_source_domain_cooldown.get((sk, "friends"), 0.0) or 0.0) - now
+            if f_rem <= 0:
+                _source_domain_cooldown.pop((sk, "friends"), None)
+                f_s = 0
+            else:
+                f_s = int(math.ceil(f_rem))
+
+            r_rem = float(_source_domain_cooldown.get((sk, "raid"), 0.0) or 0.0) - now
+            if r_rem <= 0:
+                _source_domain_cooldown.pop((sk, "raid"), None)
+                r_s = 0
+            else:
+                r_s = int(math.ceil(r_rem))
+
+            if q_s == 0 and err_s == 0 and f_s == 0:
+                healthy_friends += 1
+            if q_s == 0 and err_s == 0 and r_s == 0:
+                healthy_raid += 1
+
+            safe_label = _sanitize_source_label(
+                ep.get("name", ""),
+                ep["id"],
+                url=ep.get("url", ""),
+                key=ep.get("key", ""),
+            )
+            sources.append(
+                {
+                    "id": ep["id"],
+                    "label": safe_label,
+                    "configured": True,
+                    "key_configured": bool(ep.get("key")),
+                    "friends_cooldown_s": f_s,
+                    "raid_cooldown_s": r_s,
+                    "error_cooldown_s": err_s,
+                    "quarantined_s": q_s,
+                }
+            )
+
+    return {
+        "mode": "proxy",
+        "strategy": pool["strategy"],
+        "source_count": len(sources),
+        "healthy_friends": healthy_friends,
+        "healthy_raid": healthy_raid,
+        "sources": sources,
+    }
+
+
+def _select_proxy_candidates(
+    cfg_path: str,
+    pool: dict,
+    domain: str,
+) -> tuple[list[dict], int]:
+    """按策略与当前域健康状态选出本次请求的候选外部源列表（隔离源绝不探测）。"""
+    endpoints = pool["endpoints"]
+    n = len(endpoints)
+    if n == 0:
+        return [], 0
+
+    now = time.time()
+    healthy_indices: list[int] = []
+    cooled_candidates: list[tuple[float, int]] = []
+    quarantined_rems: list[float] = []
+
+    with _pool_lock:
+        for idx, ep in enumerate(endpoints):
+            sk = _source_state_key(cfg_path, ep)
+            q_rem = float(_source_quarantine.get(sk, 0.0) or 0.0) - now
+            if q_rem > 0:
+                quarantined_rems.append(q_rem)
+                continue
+            _source_quarantine.pop(sk, None)
+
+            err_rem = float(_source_error_cooldown.get(sk, 0.0) or 0.0) - now
+            if err_rem <= 0:
+                _source_error_cooldown.pop(sk, None)
+                err_rem = 0.0
+
+            dom_rem = float(_source_domain_cooldown.get((sk, domain), 0.0) or 0.0) - now
+            if dom_rem <= 0:
+                _source_domain_cooldown.pop((sk, domain), None)
+                dom_rem = 0.0
+
+            rem = max(err_rem, dom_rem)
+            if rem <= 0:
+                healthy_indices.append(idx)
+            else:
+                cooled_candidates.append((rem, idx))
+
+        if healthy_indices:
+            if pool["strategy"] == "failover":
+                return [endpoints[i] for i in healthy_indices], 0
+            cur_key = (cfg_path, domain)
+            start = _rr_cursor.get(cur_key, 0) % n
+            healthy_set = set(healthy_indices)
+            rotated = [
+                (start + off) % n
+                for off in range(n)
+                if (start + off) % n in healthy_set
+            ]
+            _rr_cursor[cur_key] = (rotated[0] + 1) % n
+            return [endpoints[i] for i in rotated], 0
+
+        if cooled_candidates:
+            cooled_candidates.sort(key=lambda item: (item[0], item[1]))
+            return [endpoints[cooled_candidates[0][1]]], 0
+
+        min_q = int(math.ceil(min(quarantined_rems))) if quarantined_rems else 1
+        return [], max(1, min_q)
+
+
+def _mark_source_domain_cooldown(cfg_path: str, ep: dict, domain: str, seconds: float) -> None:
+    sk = _source_state_key(cfg_path, ep)
+    until = time.time() + max(1.0, float(seconds))
+    with _pool_lock:
+        prev = float(_source_domain_cooldown.get((sk, domain), 0.0) or 0.0)
+        _source_domain_cooldown[(sk, domain)] = max(prev, until)
+
+
+def _mark_source_error_cooldown(cfg_path: str, ep: dict, seconds: float) -> None:
+    sk = _source_state_key(cfg_path, ep)
+    until = time.time() + max(1.0, float(seconds))
+    with _pool_lock:
+        prev = float(_source_error_cooldown.get(sk, 0.0) or 0.0)
+        _source_error_cooldown[sk] = max(prev, until)
+
+
+def _mark_source_quarantine(cfg_path: str, ep: dict, seconds: float) -> None:
+    sk = _source_state_key(cfg_path, ep)
+    until = time.time() + max(1.0, float(seconds))
+    with _pool_lock:
+        prev = float(_source_quarantine.get(sk, 0.0) or 0.0)
+        _source_quarantine[sk] = max(prev, until)
+
+
+def _clear_source_transient_cooldown(cfg_path: str, ep: dict, domain: str) -> None:
+    sk = _source_state_key(cfg_path, ep)
+    with _pool_lock:
+        _source_domain_cooldown.pop((sk, domain), None)
+        _source_error_cooldown.pop(sk, None)
+
+
+def _all_sources_4003_or_quarantined(cfg_path: str, endpoints: list[dict], domain: str) -> bool:
+    now = time.time()
+    with _pool_lock:
+        for ep in endpoints:
+            sk = _source_state_key(cfg_path, ep)
+            in_q = float(_source_quarantine.get(sk, 0.0) or 0.0) > now
+            in_4003 = float(_source_domain_cooldown.get((sk, domain), 0.0) or 0.0) > now
+            if not (in_q or in_4003):
+                return False
+    return bool(endpoints)
 
 
 def _format_error(code, message: str | None) -> str:
@@ -239,6 +815,57 @@ def _format_error(code, message: str | None) -> str:
     elif code == 4007:
         msg += "（token 无效，或已绑定到别的 IP）"
     return msg
+
+
+def _post_direct(
+    path: str,
+    payload: bytes,
+    data_dir: str | None,
+    domain: str,
+    cache_key: str,
+    use_cache: bool,
+) -> dict:
+    global _last_call
+    token, _is_test = _token(data_dir)
+    url = BASE + path
+    headers = {
+        "Authorization": f"ba-token {token}",
+        "Content-Type": "application/json",
+        "User-Agent": "astrbot-ba-wiki/0.9",
+    }
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    with _lock:
+        wait = MIN_INTERVAL - (time.time() - _last_call)
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = json.loads(resp.read().decode("utf-8", "ignore"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", "ignore")
+            try:
+                err_json = json.loads(err_body)
+                if isinstance(err_json, dict) and (err_json.get("message") or err_json.get("code")):
+                    err_code = err_json.get("code", exc.code)
+                    if err_code == 4003:
+                        _trip_quota_cooldown(domain=domain)
+                    raise RuntimeError(
+                        _format_error(err_code, err_json.get("message"))
+                    ) from exc
+            except json.JSONDecodeError:
+                pass
+            raise RuntimeError(f"HTTP {exc.code}") from exc
+        finally:
+            _last_call = time.time()
+
+    if raw.get("code") != 200:
+        if raw.get("code") == 4003:
+            _trip_quota_cooldown(domain=domain)
+        raise RuntimeError(_format_error(raw.get("code"), raw.get("message")))
+
+    if use_cache:
+        _cache_set(_cache, cache_key, raw, _CACHE_TTL, _CACHE_MAX)
+    return raw
 
 
 def _post(
@@ -255,52 +882,135 @@ def _post(
         if hit is not None:
             return hit  # type: ignore[return-value]
 
+    domain = _quota_domain(path)
+    rem_cd = quota_cooldown_remaining(domain)
+    if rem_cd > 0:
+        raise RuntimeError(
+            f"code=4003 什亭之匣令牌额度暂用尽，冷却保护中（{domain} 域约 {rem_cd}s 后自动恢复，请勿重复请求）"
+        )
+
     payload = json.dumps(body).encode()
-    proxy = _proxy_cfg(data_dir)
-    if proxy:
-        url = proxy[0] + path
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "astrbot-ba-wiki/0.9",
-            "X-Proxy-Key": proxy[1],
-        }
-    else:
-        token, _is_test = _token(data_dir)
-        url = BASE + path
-        headers = {
-            "Authorization": f"ba-token {token}",
-            "Content-Type": "application/json",
-            "User-Agent": "astrbot-ba-wiki/0.9",
-        }
+    pool = _proxy_pool(data_dir)
+    endpoints = pool["endpoints"]
+    if not endpoints:
+        return _post_direct(path, payload, data_dir, domain, key, use_cache)
 
-    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-    with _lock:
-        wait = MIN_INTERVAL - (time.time() - _last_call)
-        if wait > 0:
-            time.sleep(wait)
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                raw = json.loads(resp.read().decode("utf-8", "ignore"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", "ignore")
+    cfg_path = _norm_proxy_path(data_dir)
+    candidates, min_q = _select_proxy_candidates(cfg_path, pool, domain)
+    if not candidates:
+        raise RuntimeError(
+            f"code=4005 所有外部中转源均处于封禁/鉴权隔离冷却中（约 {min_q}s 后恢复，请检查中转配置与密钥）"
+        )
+
+    saw_4003 = False
+    last_4003_msg = ""
+    last_err_msg = ""
+
+    for ep in candidates:
+        sk = _source_state_key(cfg_path, ep)
+        url = ep["url"] + path
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "astrbot-ba-wiki/0.9",
+            "X-Proxy-Key": ep["key"],
+        }
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+
+        raw = None
+        with _lock:
+            with _pool_lock:
+                last_t = float(_last_call_by_target.get(sk, 0.0) or 0.0)
+            wait = MIN_INTERVAL - (time.time() - last_t)
+            if wait > 0:
+                time.sleep(wait)
             try:
-                err_json = json.loads(err_body)
-                if isinstance(err_json, dict) and (err_json.get("message") or err_json.get("code")):
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    resp_text = resp.read().decode("utf-8", "ignore")
+                try:
+                    raw = json.loads(resp_text)
+                except json.JSONDecodeError:
+                    _mark_source_error_cooldown(cfg_path, ep, pool["cooldown_error"])
+                    last_err_msg = "中转响应不是合法 JSON"
+                    continue
+                if not isinstance(raw, dict):
+                    _mark_source_error_cooldown(cfg_path, ep, pool["cooldown_error"])
+                    last_err_msg = "中转响应格式无效"
+                    continue
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", "ignore")
+                err_json = None
+                try:
+                    parsed_err = json.loads(err_body)
+                    if isinstance(parsed_err, dict):
+                        err_json = parsed_err
+                except json.JSONDecodeError:
+                    pass
+
+                body_code = err_json.get("code") if err_json else None
+                body_msg = err_json.get("message") if err_json else None
+
+                if exc.code == 401:
+                    _mark_source_quarantine(cfg_path, ep, pool["cooldown_ban"])
+                    last_err_msg = "HTTP 401（中转密钥校验失败，该源已隔离）"
+                    continue
+                if body_code == 4003:
+                    _mark_source_domain_cooldown(cfg_path, ep, domain, pool["cooldown_4003"])
+                    saw_4003 = True
+                    last_4003_msg = _sanitize_error_text(_format_error(4003, body_msg), endpoints)
+                    last_err_msg = last_4003_msg
+                    continue
+                if body_code in (4005, 4007):
+                    _mark_source_quarantine(cfg_path, ep, pool["cooldown_ban"])
+                    last_err_msg = _sanitize_error_text(_format_error(body_code, body_msg), endpoints)
+                    continue
+                if exc.code in (502, 503, 504):
+                    _mark_source_error_cooldown(cfg_path, ep, pool["cooldown_error"])
+                    last_err_msg = f"HTTP {exc.code}"
+                    continue
+
+                if err_json and (body_msg or body_code is not None):
+                    err_code = body_code if body_code is not None else exc.code
                     raise RuntimeError(
-                        _format_error(err_json.get("code", exc.code), err_json.get("message"))
-                    ) from exc
-            except json.JSONDecodeError:
-                pass
-            raise RuntimeError(f"HTTP {exc.code}") from exc
-        finally:
-            _last_call = time.time()
+                        _sanitize_error_text(_format_error(err_code, body_msg), endpoints)
+                    ) from None
+                raise RuntimeError(f"HTTP {exc.code}") from None
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+                _mark_source_error_cooldown(cfg_path, ep, pool["cooldown_error"])
+                last_err_msg = _sanitize_error_text(str(exc) or "网络请求失败", endpoints)
+                continue
+            finally:
+                now_done = time.time()
+                _last_call = now_done
+                with _pool_lock:
+                    _last_call_by_target[sk] = now_done
 
-    if raw.get("code") != 200:
-        raise RuntimeError(_format_error(raw.get("code"), raw.get("message")))
+        code = raw.get("code")
+        if code == 200:
+            _clear_source_transient_cooldown(cfg_path, ep, domain)
+            if use_cache:
+                _cache_set(_cache, key, raw, _CACHE_TTL, _CACHE_MAX)
+            return raw
+        if code == 4003:
+            _mark_source_domain_cooldown(cfg_path, ep, domain, pool["cooldown_4003"])
+            saw_4003 = True
+            last_4003_msg = _sanitize_error_text(_format_error(4003, raw.get("message")), endpoints)
+            last_err_msg = last_4003_msg
+            continue
+        if code in (4005, 4007):
+            _mark_source_quarantine(cfg_path, ep, pool["cooldown_ban"])
+            last_err_msg = _sanitize_error_text(_format_error(code, raw.get("message")), endpoints)
+            continue
 
-    if use_cache:
-        _cache_set(_cache, key, raw, _CACHE_TTL, _CACHE_MAX)
-    return raw
+        # 确定性业务错误码（如 3005 / 3025 / 60017 / 4002 等）：不切换源、不重试，直接返回/抛出
+        _clear_source_transient_cooldown(cfg_path, ep, domain)
+        raise RuntimeError(
+            _sanitize_error_text(_format_error(code, raw.get("message")), endpoints)
+        )
+
+    if saw_4003 and _all_sources_4003_or_quarantined(cfg_path, endpoints, domain):
+        _trip_quota_cooldown(domain=domain)
+        raise RuntimeError(last_4003_msg or _format_error(4003, "额度用尽"))
+    raise RuntimeError(last_err_msg or "所有外部中转源请求失败")
 
 
 # ------------------------------------------------------------------ 赛期辅助
@@ -561,6 +1271,15 @@ def _fmt_timestamp_ms(ts) -> str:
         return ""
 
 
+def _resolve_actual_server(raw_data, fallback_srv: int) -> int:
+    """优先使用接口响应体 data.server 标注真实归属区服（如国服合并查询返回 2=B服）。"""
+    if isinstance(raw_data, dict) and raw_data.get("server") is not None:
+        sv = _safe_int(raw_data.get("server"), 0)
+        if sv in SERVER_NAME:
+            return sv
+    return fallback_srv if fallback_srv in SERVER_NAME else 1
+
+
 def _parse_friend_data(data, friend_code: str) -> tuple[dict | None, list[dict]]:
     """解析 FriendsAssistView，返回 (profile, assists)。"""
     if not isinstance(data, dict) or not data:
@@ -587,6 +1306,7 @@ def _parse_friend_data(data, friend_code: str) -> tuple[dict | None, list[dict]]
             "slot": a.get("slotIndex"),
             "gear_tier": gear.get("tier", 0),
         })
+    srv_val = _safe_int(data.get("server"), 0)
     profile = {
         "nickname": data.get("nickname") or "",
         "friend_code": data.get("friendCode") or friend_code,
@@ -601,6 +1321,9 @@ def _parse_friend_data(data, friend_code: str) -> tuple[dict | None, list[dict]]
         "updated_at": _fmt_timestamp_ms(data.get("updateTime")),
         "assist_count": len(assists),
     }
+    if srv_val in SERVER_NAME:
+        profile["server_id"] = srv_val
+        profile["server"] = SERVER_NAME[srv_val]
     return profile, assists
 
 
@@ -988,21 +1711,25 @@ def assist_players(
 
 
 def player_rank(friend_code: str, server: int = 1, data_dir: str | None = None) -> dict:
-    """按好友码反查玩家信息与排名（`/api/friends/findRank`，强制携带 `server`）。
+    """按好友码反查好感榜排名（`/api/friends/findRank`，仅已收录玩家；server 自动归一化到 {1,3,4}）。
 
     注意：**不支持昵称**，只认好友码（字母数字串，如 7 位 `alhu4mb`）。
-    保留原始 `data` 字段以保持向后兼容，同时附带结构化 `profile` 摘要。
+    查玩家资料与助战请使用 `player_detail`（`/api/friends/find`），首次查询会自动收录新码。
     """
     code = str(friend_code or "").strip()
     if not code:
         return {"ok": False, "reason": "缺少好友码"}
-    srv = int(server)
-    raw = _post("/api/friends/findRank", {"server": srv, "friend": code}, data_dir)
+    req_srv = _safe_int(server, 1)
+    query_srv = normalize_find_rank_server(req_srv)
+    raw = _post("/api/friends/findRank", {"server": query_srv, "friend": code}, data_dir)
     raw_data = raw.get("data")
     profile, _assists = _parse_friend_data(raw_data, code)
+    actual_srv = _resolve_actual_server(raw_data, req_srv if req_srv in SERVER_NAME else query_srv)
     return {
         "ok": True,
-        "server": SERVER_NAME.get(srv, str(srv)),
+        "server": SERVER_NAME.get(actual_srv, str(actual_srv)),
+        "server_id": actual_srv,
+        "query_server_id": query_srv,
         "friend_code": code,
         "profile": profile,
         "data": raw_data,
@@ -1011,22 +1738,38 @@ def player_rank(friend_code: str, server: int = 1, data_dir: str | None = None) 
 
 
 def player_detail(friend_code: str, server: int = 1, data_dir: str | None = None) -> dict:
-    """按好友码查玩家档案与助战列表（`/api/friends/find`，强制携带 `server`）。
+    """按好友码查玩家档案与助战列表（`/api/friends/find`，与官网 SearchFriendDetail 同步）。
 
-    好友码为字母数字串（如 7 位 `alhu4mb`），不支持昵称。
+    国服（官服=1 与 B服=2）统一传 `server=1` 给上游，由响应体 `data.server` 反标真实区服；
+    首次查询新好友码时上游会自动实时拉取并收录。好友码为字母数字串（如 7 位 `alhu4mb`），不支持昵称。
     """
     code = str(friend_code or "").strip()
     if not code:
         return {"ok": False, "reason": "缺少好友码"}
-    srv = int(server)
-    raw = _post("/api/friends/find", {"server": srv, "friend": code}, data_dir)
+    req_srv = _safe_int(server, 1)
+    query_srv = normalize_friend_server(req_srv)
+    used_code = code
+    try:
+        raw = _post("/api/friends/find", {"server": query_srv, "friend": used_code}, data_dir)
+    except Exception as exc:  # noqa: BLE001
+        if is_fatal_auth_error(exc):
+            raise
+        low_code = code.lower()
+        msg = str(exc)
+        if low_code != code and any(k in msg for k in ("3025", "好友码", "未找到", "未收录")):
+            used_code = low_code
+            raw = _post("/api/friends/find", {"server": query_srv, "friend": used_code}, data_dir)
+        else:
+            raise
     raw_data = raw.get("data")
-    profile, assists = _parse_friend_data(raw_data, code)
+    profile, assists = _parse_friend_data(raw_data, used_code)
+    actual_srv = _resolve_actual_server(raw_data, req_srv if req_srv in SERVER_NAME else query_srv)
     return {
         "ok": True,
-        "server": SERVER_NAME.get(srv, str(srv)),
-        "server_id": srv,
-        "friend_code": code,
+        "server": SERVER_NAME.get(actual_srv, str(actual_srv)),
+        "server_id": actual_srv,
+        "query_server_id": query_srv,
+        "friend_code": used_code,
         "profile": profile,
         "assists": assists,
         "data": raw_data,
@@ -1040,33 +1783,90 @@ def refresh_friend(
     data_dir: str | None = None,
     assist_type: int = 0,
 ) -> dict:
-    """触发刷新好友最新游戏数据（`/api/friends/refresh`，强制携带 `server`）。
+    """触发刷新好友最新游戏数据（`/api/friends/refresh`，server 自动归一化：B服 2 -> 1）。
 
     绕过缓存实时请求，并自动清除该好友码在本地缓存中的 `find` / `findRank` 旧记录。
-    `assist_type`：0=全部（默认）。好友码为字母数字串（如 7 位 `alhu4mb`）。
+    若上游报 3025/未收录（首次未入库的新码），自动回退调用一次 `player_detail`（`/api/friends/find`）完成收录与实时拉取。
     """
     code = str(friend_code or "").strip()
     if not code:
         return {"ok": False, "reason": "缺少好友码"}
-    srv = int(server)
-    body = {"server": srv, "friend": code, "assistType": int(assist_type)}
-    raw = _post("/api/friends/refresh", body, data_dir, use_cache=False)
+    req_srv = _safe_int(server, 1)
+    query_srv = normalize_friend_server(req_srv)
+    body = {"server": query_srv, "friend": code, "assistType": int(assist_type)}
 
-    # 刷新成功后失效对应的旧缓存
-    _cache_delete(_cache, _post_cache_key("/api/friends/find", {"server": srv, "friend": code}))
-    _cache_delete(_cache, _post_cache_key("/api/friends/findRank", {"server": srv, "friend": code}))
+    # 清除旧缓存（按归一化后的真实请求键）
+    _cache_delete(_cache, _post_cache_key("/api/friends/find", {"server": query_srv, "friend": code}))
+    _cache_delete(_cache, _post_cache_key("/api/friends/find", {"server": query_srv, "friend": code.lower()}))
+    _cache_delete(
+        _cache,
+        _post_cache_key("/api/friends/findRank", {"server": normalize_find_rank_server(req_srv), "friend": code}),
+    )
+
+    try:
+        raw = _post("/api/friends/refresh", body, data_dir, use_cache=False)
+    except Exception as exc:  # noqa: BLE001
+        if is_fatal_auth_error(exc):
+            raise
+        msg = str(exc)
+        if any(k in msg for k in ("3025", "好友码", "未收录", "未找到")):
+            detail = player_detail(code, req_srv, data_dir)
+            if isinstance(detail, dict) and detail.get("ok"):
+                return {**detail, "refreshed": True, "indexed_via_find": True}
+        raise
 
     raw_data = raw.get("data")
     profile, assists = _parse_friend_data(raw_data, code)
+    actual_srv = _resolve_actual_server(raw_data, req_srv if req_srv in SERVER_NAME else query_srv)
     return {
         "ok": True,
         "refreshed": True,
-        "server": SERVER_NAME.get(srv, str(srv)),
-        "server_id": srv,
+        "server": SERVER_NAME.get(actual_srv, str(actual_srv)),
+        "server_id": actual_srv,
+        "query_server_id": query_srv,
         "friend_code": code,
         "profile": profile,
         "assists": assists,
         "data": raw_data,
+        "attribution": ATTRIBUTION,
+    }
+
+
+def player_raid_history(
+    friend_code: str,
+    server: int = 1,
+    limit: int = 5,
+    data_dir: str | None = None,
+) -> dict:
+    """按好友码查询玩家总力战历史战绩（`/api/friends/raid_history`，server 自动归一化：B服 2 -> 1）。"""
+    code = str(friend_code or "").strip()
+    if not code:
+        return {"ok": False, "reason": "缺少好友码"}
+    req_srv = _safe_int(server, 1)
+    query_srv = normalize_friend_server(req_srv)
+    raw = _post("/api/friends/raid_history", {"server": query_srv, "friend": code}, data_dir)
+    items = raw.get("data") or []
+    records = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        records.append({
+            "season": item.get("seasonId") if item.get("seasonId") is not None else item.get("season"),
+            "rank": item.get("rank"),
+            "score": item.get("bestRankingPoint") if item.get("bestRankingPoint") is not None else item.get("score"),
+            "tier": item.get("tier"),
+            "hard": item.get("hard") or "",
+            "level": item.get("level"),
+            "nickname": item.get("nickname"),
+        })
+    records.sort(key=lambda r: _safe_int(r.get("season"), -999), reverse=True)
+    return {
+        "ok": True,
+        "server": SERVER_NAME.get(req_srv, str(req_srv)),
+        "server_id": req_srv,
+        "query_server_id": query_srv,
+        "friend_code": code,
+        "records": records[: max(1, int(limit))],
         "attribution": ATTRIBUTION,
     }
 
@@ -1077,12 +1877,13 @@ def player_eliminate_history(
     limit: int = 5,
     data_dir: str | None = None,
 ) -> dict:
-    """按好友码查询玩家大决战历史战绩（`/api/friends/eliminate_raid_history`，强制携带 `server`）。"""
+    """按好友码查询玩家大决战历史战绩（`/api/friends/eliminate_raid_history`，server 自动归一化：B服 2 -> 1）。"""
     code = str(friend_code or "").strip()
     if not code:
         return {"ok": False, "reason": "缺少好友码"}
-    srv = int(server)
-    raw = _post("/api/friends/eliminate_raid_history", {"server": srv, "friend": code}, data_dir)
+    req_srv = _safe_int(server, 1)
+    query_srv = normalize_friend_server(req_srv)
+    raw = _post("/api/friends/eliminate_raid_history", {"server": query_srv, "friend": code}, data_dir)
     items = raw.get("data") or []
     records = []
     for item in items:
@@ -1100,8 +1901,9 @@ def player_eliminate_history(
     records.sort(key=lambda r: _safe_int(r.get("season"), -999), reverse=True)
     return {
         "ok": True,
-        "server": SERVER_NAME.get(srv, str(srv)),
-        "server_id": srv,
+        "server": SERVER_NAME.get(req_srv, str(req_srv)),
+        "server_id": req_srv,
+        "query_server_id": query_srv,
         "friend_code": code,
         "records": records[: max(1, int(limit))],
         "attribution": ATTRIBUTION,
